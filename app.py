@@ -12,7 +12,7 @@ from streamlit_folium import st_folium
 from streamlit_js_eval import get_geolocation
 
 st.set_page_config(
-    page_title="Tactical Fishing Map",
+    page_title="Saltwater & Freshwater Fishing Intelligence",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -25,150 +25,225 @@ DEFAULT_LON = -95.9431
 class SpeciesProfile:
     common_name: str
     scientific_name: str
-    zone: str
-    geographic_range: str
+    category: str  # "Inshore", "Nearshore", "Offshore / Pelagic", "Freshwater"
     preferred_temp_f: tuple[float, float]
     typical_depth_ft: tuple[float, float]
-    preferred_structures: list[str]
-    key_forage: list[str]
-    lure_profiles: dict[str, dict[str, str]]
+    structures: list[str]
+    forage: list[str]
+    lure_clear: dict[str, str]
+    lure_stained: dict[str, str]
+    favor_incoming_tide: bool
 
 
 SPECIES_DB: dict[str, SpeciesProfile] = {
     "Spotted Seatrout": SpeciesProfile(
         common_name="Spotted Seatrout",
         scientific_name="Cynoscion nebulosus",
-        zone="Inshore",
-        geographic_range="Mid-Atlantic to Gulf of Mexico bays, grass flats, channels, and passes",
+        category="Inshore",
         preferred_temp_f=(62.0, 82.0),
         typical_depth_ft=(2.0, 18.0),
-        preferred_structures=[
-            "Seagrass beds",
-            "Drop-offs",
-            "Channels",
-            "Oyster beds",
-            "Current breaks",
-            "Eddies",
-        ],
-        key_forage=["Shrimp", "Glass minnows", "Pinfish", "Mullet", "Anchovies"],
-        lure_profiles={
-            "clear_water": {
-                "lure": "Slim soft-plastic jerkbait or suspending twitchbait",
-                "color": "Silver/chartreuse, morning glory, or pearl",
-                "size_weight": "3-4 in on 1/8-1/4 oz jighead",
-                "presentation": "Crisp twitches with 1-2 sec pauses over grass-sand edges",
-            },
-            "stained_windy": {
-                "lure": "Paddle-tail swimbait or live shrimp under popping cork",
-                "color": "Chartreuse, pink/chartreuse, or glow",
-                "size_weight": "3.5-4 in on 1/4-3/8 oz jighead",
-                "presentation": "Controlled drift or slow bottom tick along deeper edges",
-            },
+        structures=["Seagrass beds", "Drop-offs", "Channels", "Oyster beds", "Current breaks"],
+        forage=["Shrimp", "Glass minnows", "Pinfish", "Mullet"],
+        lure_clear={
+            "bait_lure": "Slim soft-plastic jerkbait or suspending twitchbait",
+            "color": "Silver/chartreuse, morning glory, or pearl",
+            "size_weight": "3-4 in on 1/8-1/4 oz jighead",
+            "presentation": "Crisp twitches with 1-2 sec pauses over grass-sand edges",
         },
+        lure_stained={
+            "bait_lure": "Paddle-tail swimbait or live shrimp under popping cork",
+            "color": "Chartreuse, pink/chartreuse, or glow",
+            "size_weight": "3.5-4 in on 1/4-3/8 oz jighead",
+            "presentation": "Controlled drift or slow tick along deeper edges",
+        },
+        favor_incoming_tide=True,
     ),
     "Redfish / Red Drum": SpeciesProfile(
         common_name="Redfish / Red Drum",
         scientific_name="Sciaenops ocellatus",
-        zone="Inshore",
-        geographic_range="Atlantic and Gulf of Mexico estuaries, bays, flats, and passes",
+        category="Inshore",
         preferred_temp_f=(60.0, 82.0),
         typical_depth_ft=(1.0, 12.0),
-        preferred_structures=[
-            "Seagrass beds",
-            "Oyster beds",
-            "Sandbars",
-            "Tidal creeks",
-            "Passes",
-            "Shoreline transitions",
-        ],
-        key_forage=["Shrimp", "Crabs", "Mullet", "Pinfish", "Glass minnows"],
-        lure_profiles={
-            "clear_water": {
-                "lure": "Weedless paddle-tail swimbait or gold/copper spoon",
-                "color": "Natural baitfish, rootbeer, or hammered gold",
-                "size_weight": "3-4 in on 1/8-1/4 oz jighead; 1/4-1/2 oz spoon",
-                "presentation": "Slow, steady roll along grass-to-sand or oyster edges",
-            },
-            "stained_windy": {
-                "lure": "Thumping paddle-tail or shrimp under popping cork",
-                "color": "Chartreuse/white, electric chicken, or red/chartreuse",
-                "size_weight": "3.5-4 in on 1/4 oz jighead",
-                "presentation": "Moderate retrieve with short pauses along current seams",
-            },
+        structures=["Seagrass beds", "Oyster beds", "Sandbars", "Tidal creeks", "Passes"],
+        forage=["Shrimp", "Crabs", "Mullet", "Pinfish"],
+        lure_clear={
+            "bait_lure": "Weedless paddle-tail swimbait or gold spoon",
+            "color": "Natural baitfish, rootbeer, or gold",
+            "size_weight": "3-4 in on 1/8-1/4 oz jighead; 1/4-1/2 oz spoon",
+            "presentation": "Slow steady roll along grass-to-sand or oyster transitions",
         },
+        lure_stained={
+            "bait_lure": "Thumping paddle-tail or live/cut shrimp",
+            "color": "Chartreuse/white, electric chicken, or red/chartreuse",
+            "size_weight": "3.5-4 in on 1/4 oz jighead",
+            "presentation": "Moderate retrieve with pauses along current seams and drains",
+        },
+        favor_incoming_tide=True,
     ),
     "Flounder": SpeciesProfile(
         common_name="Flounder",
         scientific_name="Paralichthys lethostigma / albigutta",
-        zone="Inshore",
-        geographic_range="Atlantic and Gulf coastal bays, passes, jetties, and channels",
+        category="Inshore",
         preferred_temp_f=(58.0, 79.0),
         typical_depth_ft=(3.0, 35.0),
-        preferred_structures=[
-            "Drop-offs",
-            "Channels",
-            "Passes",
-            "Jetties",
-            "Mud flats",
-            "Sandbars",
-        ],
-        key_forage=["Glass minnows", "Shrimp", "Small baitfish", "Anchovies"],
-        lure_profiles={
-            "clear_water": {
-                "lure": "4 in soft-plastic minnow/paddle-tail or live finger mullet",
-                "color": "Natural shad, rootbeer/chartreuse, or glow",
-                "size_weight": "1/4-1/2 oz jighead or Carolina rig with 1/2-1 oz sinker",
-                "presentation": "Slow drag on bottom across drop-offs and sand-mud transitions",
-            },
-            "stained_windy": {
-                "lure": "4 in grub/swimbait tipped with strip bait or live minnow",
-                "color": "Chartreuse, orange/chartreuse, or electric chicken",
-                "size_weight": "3/8-3/4 oz jighead or Carolina rig",
-                "presentation": "Methodical bottom contact with pauses in current flow",
-            },
+        structures=["Drop-offs", "Channels", "Passes", "Jetties", "Mud flats"],
+        forage=["Glass minnows", "Shrimp", "Small baitfish", "Anchovies"],
+        lure_clear={
+            "bait_lure": "4 in soft-plastic minnow/paddle-tail or live finger mullet",
+            "color": "Natural shad, rootbeer/chartreuse, or glow",
+            "size_weight": "1/4-1/2 oz jighead or Carolina rig (1/2-1 oz sinker)",
+            "presentation": "Slow bottom drag across drop-offs and sand-mud transitions",
         },
+        lure_stained={
+            "bait_lure": "4 in grub/swimbait tipped with strip bait or live minnow",
+            "color": "Chartreuse, orange/chartreuse, or electric chicken",
+            "size_weight": "3/8-3/4 oz jighead or Carolina rig",
+            "presentation": "Methodical bottom contact with pauses in outgoing/incoming flow",
+        },
+        favor_incoming_tide=False,
+    ),
+    "Snook": SpeciesProfile(
+        common_name="Snook",
+        scientific_name="Centropomus undecimalis",
+        category="Inshore",
+        preferred_temp_f=(68.0, 84.0),
+        typical_depth_ft=(2.0, 20.0),
+        structures=["Mangroves", "Passes", "Jetties", "Bridge pilings", "Current breaks"],
+        forage=["Mullet", "Shrimp", "Pinfish", "Glass minnows"],
+        lure_clear={
+            "bait_lure": "Soft-plastic jerkbait, walking topwater, or live shrimp/mullet",
+            "color": "White, pearl, or natural mullet",
+            "size_weight": "3-4 in soft plastic on 1/8-1/4 oz jighead",
+            "presentation": "Cast along current edges and shaded structure lines",
+        },
+        lure_stained={
+            "bait_lure": "Paddle-tail swimbait or live pilchard/mullet",
+            "color": "Chartreuse, white/chartreuse, or gold",
+            "size_weight": "1/4-3/8 oz jighead",
+            "presentation": "Steady retrieve tight to structure edges in moving water",
+        },
+        favor_incoming_tide=True,
     ),
     "Spanish Mackerel": SpeciesProfile(
         common_name="Spanish Mackerel",
         scientific_name="Scomberomorus maculatus",
-        zone="Nearshore",
-        geographic_range="Atlantic and Gulf nearshore waters, passes, beaches, and piers",
+        category="Nearshore",
         preferred_temp_f=(68.0, 84.0),
         typical_depth_ft=(5.0, 45.0),
-        preferred_structures=[
-            "Passes",
-            "Inlets",
-            "Current breaks",
-            "Artificial reefs",
-            "Sandbars",
-            "Piers",
-        ],
-        key_forage=["Anchovies", "Glass minnows", "Pilchards", "Threadfin herring"],
-        lure_profiles={
-            "clear_water": {
-                "lure": "Metal casting spoon, trolling spoon, or slender minnow lure",
-                "color": "Silver, chrome/blue, or silver/pink",
-                "size_weight": "1/2-1 oz spoon with fluorocarbon/wire leader",
-                "presentation": "Fast, continuous retrieve along bait rips and clean edges",
-            },
-            "stained_windy": {
-                "lure": "Metallic minnow plug or flashy spoon",
-                "color": "Silver/chartreuse or pink/silver",
-                "size_weight": "3/4-1 oz lure",
-                "presentation": "Brisk retrieve near surface bait and current edges",
-            },
+        structures=["Passes", "Inlets", "Current breaks", "Artificial reefs", "Sandbars"],
+        forage=["Anchovies", "Glass minnows", "Pilchards", "Threadfin herring"],
+        lure_clear={
+            "bait_lure": "Metal casting spoon, trolling spoon, or slender minnow lure",
+            "color": "Silver, chrome/blue, or silver/pink",
+            "size_weight": "1/2-1 oz spoon with fluorocarbon/wire leader",
+            "presentation": "Fast continuous retrieve along bait rips and clean edges",
         },
+        lure_stained={
+            "bait_lure": "Flashy metal jig or silver/chartreuse minnow plug",
+            "color": "Silver/chartreuse or pink/silver",
+            "size_weight": "3/4-1 oz lure",
+            "presentation": "Brisk retrieve near surface bait and current edges",
+        },
+        favor_incoming_tide=True,
+    ),
+    "King Mackerel": SpeciesProfile(
+        common_name="King Mackerel",
+        scientific_name="Scomberomorus cavalla",
+        category="Nearshore",
+        preferred_temp_f=(70.0, 84.0),
+        typical_depth_ft=(15.0, 120.0),
+        structures=["Artificial reefs", "Natural reefs", "Offshore platforms", "Ridges"],
+        forage=["Menhaden", "Sardines", "Ballyhoo", "Threadfin herring"],
+        lure_clear={
+            "bait_lure": "Live pogie/menhaden, ribbonfish, or trolling spoon/duster",
+            "color": "Silver, blue/silver, or pink/white",
+            "size_weight": "1-2 oz weights / wire or heavy fluorocarbon leader",
+            "presentation": "Slow-troll or drift live bait near structure edges and current",
+        },
+        lure_stained={
+            "bait_lure": "High-flash spoon or cigar minnow/ballyhoo behind planers",
+            "color": "Chartreuse/silver or pink/silver",
+            "size_weight": "1.5-2.5 oz troll/drift rig",
+            "presentation": "Steady troll or drift along temperature/current lines",
+        },
+        favor_incoming_tide=True,
+    ),
+    "Red Snapper": SpeciesProfile(
+        common_name="Red Snapper",
+        scientific_name="Lutjanus campechanus",
+        category="Nearshore",
+        preferred_temp_f=(64.0, 80.0),
+        typical_depth_ft=(40.0, 220.0),
+        structures=["Offshore platforms", "Artificial reefs", "Natural reefs", "Ridges"],
+        forage=["Squid", "Small reef fish", "Crabs", "Anchovies"],
+        lure_clear={
+            "bait_lure": "Cut squid/menhaden or vertical jig / bucktail",
+            "color": "Red, pink, or natural baitfish",
+            "size_weight": "2-6 oz jig/sinker matched to current depth",
+            "presentation": "Drop to bottom structure edge and work vertically off relief",
+        },
+        lure_stained={
+            "bait_lure": "Cut bait on bottom rig or heavy vibrating jig",
+            "color": "Chartreuse, red/white, or orange",
+            "size_weight": "3-8 oz weight to hold bottom in current",
+            "presentation": "Controlled bottom hold just up-current of structure",
+        },
+        favor_incoming_tide=False,
+    ),
+    "Mahi-Mahi": SpeciesProfile(
+        common_name="Mahi-Mahi",
+        scientific_name="Coryphaena hippurus",
+        category="Offshore / Pelagic",
+        preferred_temp_f=(74.0, 86.0),
+        typical_depth_ft=(0.0, 60.0),
+        structures=["Current breaks", "Ocean fronts", "Offshore platforms", "Eddies"],
+        forage=["Ballyhoo", "Flying fish", "Squid", "Sardines"],
+        lure_clear={
+            "bait_lure": "Ballyhoo, trolling feather/skirt, or casting swimbait/popper",
+            "color": "Blue/white, pink/white, or chartreuse/green",
+            "size_weight": "1/2-2 oz trolling/casting rigs",
+            "presentation": "Troll weedlines/current edges; pitch baits to surface fish",
+        },
+        lure_stained={
+            "bait_lure": "Bright trolling skirt or chugger/popper",
+            "color": "Chartreuse/pink or bright green/yellow",
+            "size_weight": "1-2 oz rig",
+            "presentation": "Active surface/near-surface pull along current seams",
+        },
+        favor_incoming_tide=True,
+    ),
+    "Largemouth Bass": SpeciesProfile(
+        common_name="Largemouth Bass",
+        scientific_name="Micropterus salmoides",
+        category="Freshwater",
+        preferred_temp_f=(62.0, 78.0),
+        typical_depth_ft=(2.0, 16.0),
+        structures=["Points", "Drop-offs", "Shoreline transitions", "Current breaks"],
+        forage=["Glass minnows", "Threadfin herring", "Crabs", "Aquatic insects"],
+        lure_clear={
+            "bait_lure": "Soft-plastic worm, finesse swimbait, or suspending jerkbait",
+            "color": "Green pumpkin, natural shad, or watermelon",
+            "size_weight": "1/8-3/8 oz Texas/jig rig",
+            "presentation": "Slowly work points, ledges, and cover edges with pauses",
+        },
+        lure_stained={
+            "bait_lure": "Spinnerbait, chatterbait/bladed jig, or crankbait",
+            "color": "Chartreuse/white, black/blue, or firetiger",
+            "size_weight": "3/8-1/2 oz lure",
+            "presentation": "Steady vibration and deflection along banks and depth breaks",
+        },
+        favor_incoming_tide=False,
     ),
 }
 
 
-def _normalize_deg(deg: float) -> float:
+def _norm_deg(deg: float) -> float:
     return deg % 360.0
 
 
-def _bearing_to_cardinal(deg: float) -> str:
+def _cardinal(deg: float) -> str:
     dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
-    return dirs[int((_normalize_deg(deg) + 22.5) // 45.0) % 8]
+    return dirs[int((_norm_deg(deg) + 22.5) // 45.0) % 8]
 
 
 def _calc_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -202,380 +277,212 @@ def _offset_nm(
 
 
 @st.cache_data(ttl=1800)
-def _fetch_weather(lat: float, lon: float) -> dict[str, float]:
-    fallback = {"temperature": 72.0, "windspeed": 10.0, "winddirection": 135.0}
+def _fetch_weather_and_marine(lat: float, lon: float) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "air_temp_f": 72.0,
+        "wind_speed_mph": 10.0,
+        "wind_gusts_mph": None,
+        "wind_dir_deg": 135.0,
+        "cloud_cover_pct": None,
+        "precip_in": None,
+        "pressure_hpa": None,
+        "humidity_pct": None,
+        "wave_height_m": None,
+        "swell_period_s": None,
+        "ocean_current_kts": None,
+        "water_temp_f": None,
+        "salinity_psu": None,
+    }
     try:
-        url = (
+        w_url = (
             f"https://api.open-meteo.com/v1/forecast"
-            f"?latitude={lat:.4f}&longitude={lon:.4f}&current_weather=true"
+            f"?latitude={lat:.4f}&longitude={lon:.4f}"
+            f"&current=temperature_2m,relative_humidity_2m,precipitation,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m"
+            f"&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch"
         )
-        r = requests.get(url, timeout=6)
+        r = requests.get(w_url, timeout=6)
         r.raise_for_status()
-        cur = r.json().get("current_weather", {})
-        return {
-            "temperature": float(cur.get("temperature", fallback["temperature"])),
-            "windspeed": float(cur.get("windspeed", fallback["windspeed"])),
-            "winddirection": float(cur.get("winddirection", fallback["winddirection"])),
-        }
+        cur = r.json().get("current", {})
+        if cur.get("temperature_2m") is not None:
+            data["air_temp_f"] = float(cur["temperature_2m"])
+        if cur.get("wind_speed_10m") is not None:
+            data["wind_speed_mph"] = float(cur["wind_speed_10m"])
+        if cur.get("wind_gusts_10m") is not None:
+            data["wind_gusts_mph"] = float(cur["wind_gusts_10m"])
+        if cur.get("wind_direction_10m") is not None:
+            data["wind_dir_deg"] = float(cur["wind_direction_10m"])
+        if cur.get("cloud_cover") is not None:
+            data["cloud_cover_pct"] = float(cur["cloud_cover"])
+        if cur.get("precipitation") is not None:
+            data["precip_in"] = float(cur["precipitation"])
+        if cur.get("surface_pressure") is not None:
+            data["pressure_hpa"] = float(cur["surface_pressure"])
+        if cur.get("relative_humidity_2m") is not None:
+            data["humidity_pct"] = float(cur["relative_humidity_2m"])
     except Exception:
-        return fallback
+        pass
+
+    try:
+        m_url = (
+            f"https://marine-api.open-meteo.com/v1/marine"
+            f"?latitude={lat:.4f}&longitude={lon:.4f}"
+            f"&current=wave_height,swell_wave_period,ocean_current_velocity"
+        )
+        mr = requests.get(m_url, timeout=6)
+        if mr.status_code == 200:
+            mcur = mr.json().get("current", {})
+            if mcur.get("wave_height") is not None:
+                data["wave_height_m"] = float(mcur["wave_height"])
+            if mcur.get("swell_wave_period") is not None:
+                data["swell_period_s"] = float(mcur["swell_wave_period"])
+            if mcur.get("ocean_current_velocity") is not None:
+                # Open-Meteo marine current velocity is in km/h; convert to knots
+                data["ocean_current_kts"] = round(
+                    float(mcur["ocean_current_velocity"]) * 0.539957, 2
+                )
+    except Exception:
+        pass
+
+    return data
 
 
 @st.cache_data(ttl=1800)
-def _check_water_zone(lat: float, lon: float) -> tuple[bool, str, str]:
+def _check_zone_fishability(
+    lat: float, lon: float, mode: str, wave_height_m: float | None
+) -> tuple[bool, str, str]:
+    if mode == "Freshwater Mode":
+        return True, "Freshwater / Inland", f"Freshwater intelligence active near ({lat:.4f}, {lon:.4f})."
+
+    # Check nearby coastal/marine sample points for wave data
     pts = [
         (lat, lon),
         _offset_nm(lat, lon, 1.5, 90.0),
         _offset_nm(lat, lon, 1.5, 135.0),
         _offset_nm(lat, lon, 1.5, 180.0),
     ]
-    latest_wave = None
-    for s_lat, s_lon in pts:
-        try:
-            m_url = (
-                f"https://marine-api.open-meteo.com/v1/marine"
-                f"?latitude={s_lat:.4f}&longitude={s_lon:.4f}&current=wave_height"
-            )
-            m_r = requests.get(m_url, timeout=5)
-            if m_r.status_code == 200:
-                wh = m_r.json().get("current", {}).get("wave_height")
-                if wh is not None:
-                    latest_wave = float(wh)
-                    break
-        except Exception:
-            continue
+    found_wave = wave_height_m
+    if found_wave is None:
+        for s_lat, s_lon in pts[1:]:
+            try:
+                m_url = (
+                    f"https://marine-api.open-meteo.com/v1/marine"
+                    f"?latitude={s_lat:.4f}&longitude={s_lon:.4f}&current=wave_height"
+                )
+                mr = requests.get(m_url, timeout=5)
+                if mr.status_code == 200:
+                    wh = mr.json().get("current", {}).get("wave_height")
+                    if wh is not None:
+                        found_wave = float(wh)
+                        break
+            except Exception:
+                continue
 
-    if latest_wave is not None:
-        zone = (
-            "Offshore / Gulf"
-            if (latest_wave >= 1.2 or lat < 27.65)
-            else "Bay / Coastal"
-        )
-        return (
-            True,
-            zone,
-            f"Fishable {zone.lower()} near ({lat:.4f}, {lon:.4f}) — wave height {latest_wave:.1f} m.",
-        )
+    if found_wave is not None:
+        z_type = "Offshore / Pelagic" if (found_wave >= 1.2 or lat < 27.65) else "Bay / Inshore"
+        return True, z_type, f"Saltwater {z_type.lower()} zone near ({lat:.4f}, {lon:.4f}) — wave height {found_wave:.1f} m."
 
     if (25.5 <= lat <= 29.8) and (-97.6 <= lon <= -93.8):
         dist_houston = _calc_nm(lat, lon, 29.7604, -95.3698)
         if dist_houston < 25.0 and lat > 29.62:
-            return (
-                False,
-                "Inland / Non-Fishable",
-                f"Inland area near ({lat:.4f}, {lon:.4f}) — heat map hidden over land.",
-            )
-        return True, "Bay / Coastal", f"Coastal/bay zone near ({lat:.4f}, {lon:.4f})."
+            return False, "Inland / Non-Saltwater", f"Inland city area near ({lat:.4f}, {lon:.4f}) — saltwater heat map hidden."
+        return True, "Bay / Inshore", f"Gulf coastal/bay zone near ({lat:.4f}, {lon:.4f})."
 
-    return (
-        False,
-        "Inland / Non-Fishable",
-        f"No fishable coastal/marine water at ({lat:.4f}, {lon:.4f}) — heat map hidden.",
-    )
+    return False, "Inland / Non-Saltwater", f"No saltwater habitat detected at ({lat:.4f}, {lon:.4f}) — saltwater heat map hidden."
 
 
-def evaluate_conditions_and_intelligence(
+def _fmt_or_unavail(val: float | None, unit: str, fmt: str = ".1f") -> str:
+    if val is None:
+        return "Unavailable (no live sensor)"
+    return f"{format(val, fmt)} {unit}".strip()
+
+
+def _build_species_heat_points(
     *,
-    species_key: str,
+    profile: SpeciesProfile,
+    center_lat: float,
+    center_lon: float,
+    radius_nm: float,
+    wind_mph: float,
+    wind_dir: float,
+    tide_state: str,
+    clarity_level: str,
+) -> list[list[float]]:
+    downwind = _norm_deg(wind_dir + 180.0)
+    cross_a = _norm_deg(wind_dir + 90.0)
+    cross_b = _norm_deg(wind_dir + 270.0)
+    tide_match = (
+        (tide_state == "Incoming" and profile.favor_incoming_tide)
+        or (tide_state == "Outgoing" and not profile.favor_incoming_tide)
+    )
+    tide_mult = 1.2 if tide_match else (1.05 if tide_state != "Slack" else 0.85)
+    wind_mult = 1.18 if wind_mph >= 14.0 else 1.0
+    clarity_mult = 1.1 if clarity_level == "Stained / Choppy" and wind_mph >= 12.0 else 1.0
+
+    bearings = [downwind, cross_a, cross_b, wind_dir]
+    base_w = [0.92, 0.84, 0.80, 0.68]
+    pts: list[list[float]] = [[round(center_lat, 5), round(center_lon, 5), 0.60]]
+    for idx, (brng, bw) in enumerate(zip(bearings, base_w), start=1):
+        d_nm = round(max(0.2, radius_nm * (0.22 + 0.14 * idx)), 2)
+        p_lat, p_lon = _offset_nm(center_lat, center_lon, d_nm, brng)
+        w = min(1.0, round(bw * tide_mult * wind_mult * clarity_mult, 3))
+        pts.append([p_lat, p_lon, w])
+    return pts
+
+
+def _evaluate_species_intelligence(
+    *,
+    profile: SpeciesProfile,
     lat: float,
     lon: float,
     radius_nm: float,
+    zone_type: str,
     air_temp_f: float,
-    wind_speed_mph: float,
-    wind_dir_deg: float,
+    wind_mph: float,
+    wind_gusts: float | None,
+    wind_dir: float,
+    cloud_cover: float | None,
+    precip_in: float | None,
+    pressure_hpa: float | None,
     tide_state: str,
+    clarity_level: str,
+    period_label: str,
 ) -> dict[str, Any]:
-    profile = SPECIES_DB.get(species_key, SPECIES_DB["Spotted Seatrout"])
-    downwind_deg = _normalize_deg(wind_dir_deg + 180.0)
-    tide_lower = tide_state.lower()
+    downwind = _norm_deg(wind_dir + 180.0)
+    tide_bearing = downwind if tide_state == "Incoming" else (
+        _norm_deg(downwind + 180.0) if tide_state == "Outgoing" else _norm_deg(downwind + 90.0)
+    )
 
-    if "incoming" in tide_lower:
-        tide_bearing = downwind_deg
-        tide_rationale = (
-            f"Incoming tide pushes bait toward edges, flats, and structure faces while "
-            f"{profile.common_name} use moving water along transitions."
-        )
-    elif "outgoing" in tide_lower:
-        tide_bearing = _normalize_deg(downwind_deg + 180.0)
-        tide_rationale = (
-            f"Outgoing tide pulls forage off flats and through passes, cuts, and channel seams "
-            f"where {profile.common_name} ambush moving prey."
-        )
-    else:
-        tide_bearing = _normalize_deg(downwind_deg + 90.0)
-        tide_rationale = (
-            f"Slack tide concentrates {profile.common_name} into deeper pockets, cuts, and "
-            f"channel edges where water movement stays active."
-        )
-
-    w_weight = 0.65 if profile.zone == "Inshore" else 0.40
+    w_weight = 0.65 if profile.category == "Inshore" else 0.42
     f_weight = 1.0 - w_weight
-    wind_factor = min(1.0, wind_speed_mph / 20.0)
-    vx = (
-        w_weight * math.sin(math.radians(downwind_deg)) * wind_factor
-        + f_weight * math.sin(math.radians(tide_bearing)) * 0.7
-    )
-    vy = (
-        w_weight * math.cos(math.radians(downwind_deg)) * wind_factor
-        + f_weight * math.cos(math.radians(tide_bearing)) * 0.7
-    )
-    heading_deg = (
-        _normalize_deg(math.degrees(math.atan2(vx, vy)))
-        if math.hypot(vx, vy) > 1e-4
-        else downwind_deg
-    )
+    wind_factor = min(1.0, wind_mph / 20.0)
+    vx = w_weight * math.sin(math.radians(downwind)) * wind_factor + f_weight * math.sin(math.radians(tide_bearing)) * 0.7
+    vy = w_weight * math.cos(math.radians(downwind)) * wind_factor + f_weight * math.cos(math.radians(tide_bearing)) * 0.7
+    heading_deg = _norm_deg(math.degrees(math.atan2(vx, vy))) if math.hypot(vx, vy) > 1e-4 else downwind
 
     low_ft, high_ft = profile.typical_depth_ft
-    mid_ft = round((low_ft + high_ft) / 2.0, 1)
-    is_stained = wind_speed_mph >= 14.0
-    lure_choice = profile.lure_profiles["stained_windy" if is_stained else "clear_water"]
+    depth_ft = round((low_ft + high_ft) / 2.0, 1)
+    if wind_mph >= 16.0 and profile.category == "Inshore":
+        depth_ft = round(min(high_ft, depth_ft + 2.0), 1)
+    elif cloud_cover is not None and cloud_cover >= 70.0:
+        depth_ft = round(max(low_ft, depth_ft - 1.5), 1)
 
-    return {
-        "species": profile.common_name,
-        "projected_heading_deg": round(heading_deg),
-        "projected_heading_cardinal": _bearing_to_cardinal(heading_deg),
-        "holding_depth_ft": mid_ft,
-        "transition_zone": f"{profile.preferred_structures[0]} to {profile.preferred_structures[1]}",
-        "explanations": {
-            "where_and_heading": (
-                f"Projected heading is {heading_deg:.0f}° ({_bearing_to_cardinal(heading_deg)}) "
-                f"within {radius_nm:.1f} NM of ({lat:.4f}, {lon:.4f}), shaped by "
-                f"{wind_speed_mph:.1f} mph wind from {wind_dir_deg:.0f}° ({_bearing_to_cardinal(wind_dir_deg)}) "
-                f"at {air_temp_f:.1f}°F and {tide_lower} tide."
-            ),
-            "tide_and_current": tide_rationale,
-            "forage_and_tackle": (
-                f"Forage: {', '.join(profile.key_forage[:3])}. Use {lure_choice['lure']} "
-                f"({lure_choice['color']}, {lure_choice['size_weight']}) — {lure_choice['presentation']}."
-            ),
-        },
-    }
+    is_stained = clarity_level == "Stained / Choppy" or wind_mph >= 14.0
+    tackle = profile.lure_stained if is_stained else profile.lure_clear
 
+    # Multi-model suitability & activity scoring (distinct components)
+    temp_low, temp_high = profile.preferred_temp_f
+    habitat_suitability = 86 if temp_low <= air_temp_f <= temp_high else 66
+    feeding_activity = 72
+    if tide_state in ("Incoming", "Outgoing"):
+        feeding_activity += 14
+    if 6.0 <= wind_mph <= 18.0:
+        feeding_activity += 8
+    if precip_in is not None and precip_in > 0.25:
+        feeding_activity -= 8
+    feeding_activity = max(25, min(97, feeding_activity))
 
-def _heat_points(
-    center_lat: float,
-    center_lon: float,
-    radius_nm: float,
-    wind_mph: float,
-    wind_dir: float,
-    tide_state: str,
-) -> list[list[float]]:
-    flow_boost = 1.2 if tide_state != "Slack" else 0.9
-    wind_boost = 1.2 if wind_mph >= 14.0 else 1.0
-    bearings = [
-        (wind_dir + 180.0) % 360.0,
-        (wind_dir + 90.0) % 360.0,
-        (wind_dir + 270.0) % 360.0,
-        wind_dir,
-    ]
-    weights = [
-        min(1.0, 0.95 * wind_boost),
-        min(1.0, 0.88 * flow_boost),
-        min(1.0, 0.84 * flow_boost),
-        0.72,
-    ]
-    out = [[round(center_lat, 5), round(center_lon, 5), 0.65]]
-    for idx, (brng, w) in enumerate(zip(bearings, weights), start=1):
-        p_lat, p_lon = _offset_nm(
-            center_lat, center_lon, max(0.15, radius_nm * (0.22 + 0.15 * idx)), brng
-        )
-        out.append([p_lat, p_lon, round(w, 3)])
-    return out
+    spot_lat, spot_lon = _offset_nm(center_lat := lat, center_lon := lon, round(max(0.3, radius_nm * 0.45), 2), heading_deg)
+    structure_focus = f"{profile.structures[0]} -> {profile.structures[1]}"
 
-
-def _spot_points(
-    center_lat: float,
-    center_lon: float,
-    zone_type: str,
-    radius_nm: float,
-    wind_mph: float,
-    wind_dir: float,
-    tide_state: str,
-) -> list[dict[str, Any]]:
-    leeward = (wind_dir + 180.0) % 360.0
-    specs = [
-        (leeward, 0.42, "Leeward / Protected Edge", 90 if wind_mph >= 14 else 72),
-        (
-            (wind_dir + 90.0) % 360.0,
-            0.50,
-            "Channel / Depth Break",
-            88 if tide_state != "Slack" else 70,
-        ),
-        (
-            (wind_dir + 270.0) % 360.0,
-            0.60,
-            "Pass / Current Funnel",
-            92 if tide_state != "Slack" else 65,
-        ),
-        (wind_dir, 0.55, "Windward / Bait Push", 84 if wind_mph >= 10 else 74),
-    ]
-    if zone_type == "Offshore / Gulf":
-        specs = [
-            (135.0, 0.55, "Current / Color Edge", 90),
-            ((wind_dir + 90.0) % 360.0, 0.50, "Structure / Contour Line", 88),
-            (wind_dir, 0.65, "Drift Line", 85),
-            ((wind_dir + 270.0) % 360.0, 0.70, "Deep Drop / Rip", 82),
-        ]
-    rows: list[dict[str, Any]] = []
-    for brng, fac, label, sc in specs:
-        d_nm = round(max(0.2, radius_nm * fac), 2)
-        p_lat, p_lon = _offset_nm(center_lat, center_lon, d_nm, brng)
-        rows.append(
-            {"lat": p_lat, "lon": p_lon, "dist_nm": d_nm, "label": label, "score": sc}
-        )
-    return sorted(rows, key=lambda x: x["score"], reverse=True)
-
-
-def run_fishing_app() -> None:
-    st.title("Tactical Fishing Map")
-
-    if "anchor_lat" not in st.session_state:
-        st.session_state.anchor_lat = DEFAULT_LAT
-    if "anchor_lon" not in st.session_state:
-        st.session_state.anchor_lon = DEFAULT_LON
-    if "gps_done" not in st.session_state:
-        st.session_state.gps_done = False
-
-    with st.sidebar:
-        st.header("Area & Condition Controls")
-        use_gps = st.checkbox("Use Device GPS Location", value=False)
-        if use_gps:
-            geo = get_geolocation()
-            if geo and "coords" in geo and not st.session_state.gps_done:
-                st.session_state.anchor_lat = float(geo["coords"]["latitude"])
-                st.session_state.anchor_lon = float(geo["coords"]["longitude"])
-                st.session_state.gps_done = True
-        else:
-            st.session_state.gps_done = False
-
-        with st.form("coord_jump_form"):
-            jump_lat = st.number_input(
-                "Latitude",
-                value=float(st.session_state.anchor_lat),
-                format="%.4f",
-                step=0.0100,
-            )
-            jump_lon = st.number_input(
-                "Longitude",
-                value=float(st.session_state.anchor_lon),
-                format="%.4f",
-                step=0.0100,
-            )
-            applied = st.form_submit_button("Jump to Coordinates")
-            if applied:
-                st.session_state.anchor_lat = float(jump_lat)
-                st.session_state.anchor_lon = float(jump_lon)
-
-        species_key = st.selectbox(
-            "Target Species", options=list(SPECIES_DB.keys()), index=0
-        )
-        tide_state = st.selectbox(
-            "Tide State", options=["Incoming", "Outgoing", "Slack"], index=0
-        )
-        radius_nm = st.slider(
-            "Scan Radius (NM)", min_value=0.5, max_value=20.0, value=4.0, step=0.5
-        )
-        zoom = st.slider("Map Zoom", min_value=7, max_value=15, value=11)
-
-        weather = _fetch_weather(
-            st.session_state.anchor_lat, st.session_state.anchor_lon
-        )
-        wind_mph = st.slider(
-            "Wind Speed (mph)",
-            min_value=0.0,
-            max_value=35.0,
-            value=min(35.0, max(0.0, round(weather["windspeed"], 1))),
-            step=0.5,
-        )
-        wind_dir = st.slider(
-            "Wind Direction (deg)",
-            min_value=0.0,
-            max_value=360.0,
-            value=min(360.0, max(0.0, round(weather["winddirection"], 0))),
-            step=5.0,
-        )
-
-    c_lat = float(st.session_state.anchor_lat)
-    c_lon = float(st.session_state.anchor_lon)
-    has_water, zone_type, zone_msg = _check_water_zone(c_lat, c_lon)
-    spots = _spot_points(
-        c_lat, c_lon, zone_type, radius_nm, wind_mph, wind_dir, tide_state
-    )
-
-    if not has_water:
-        st.warning(f"**No Fish Heat Map Shown:** {zone_msg}")
-    else:
-        st.success(f"**{species_key} — {zone_type}:** {zone_msg}")
-
-    m = folium.Map(
-        location=[c_lat, c_lon], zoom_start=zoom, tiles="OpenStreetMap", control_scale=True
-    )
-    folium.Marker(
-        location=[c_lat, c_lon],
-        tooltip=f"Viewed Area ({c_lat:.4f}, {c_lon:.4f})",
-        icon=folium.Icon(
-            color="blue" if has_water else "gray", icon="crosshairs", prefix="fa"
-        ),
-    ).add_to(m)
-
-    if has_water:
-        HeatMap(
-            _heat_points(c_lat, c_lon, radius_nm, wind_mph, wind_dir, tide_state),
-            name="Fish Activity Heat Map",
-            radius=32,
-            blur=24,
-            min_opacity=0.4,
-            max_zoom=16,
-        ).add_to(m)
-        for pt in spots:
-            good = pt["score"] >= 80
-            color = "#16a34a" if good else "#d97706"
-            folium.CircleMarker(
-                location=[pt["lat"], pt["lon"]],
-                radius=9 if good else 7,
-                color=color,
-                fill=True,
-                fill_color=color,
-                fill_opacity=0.85,
-                tooltip=f"{pt['label']} (Score {pt['score']})",
-                popup=folium.Popup(
-                    f"<b>{pt['label']}</b><br>Score: {pt['score']}/100<br>"
-                    f"Coords: {pt['lat']:.4f}, {pt['lon']:.4f} ({pt['dist_nm']} NM)",
-                    max_width=240,
-                ),
-            ).add_to(m)
-        folium.LayerControl(collapsed=False).add_to(m)
-
-    st_folium(
-        m,
-        key="fishing_map",
-        width="100%",
-        height=540,
-        returned_objects=[],
-    )
-
-    if has_water:
-        info = evaluate_conditions_and_intelligence(
-            species_key=species_key,
-            lat=c_lat,
-            lon=c_lon,
-            radius_nm=radius_nm,
-            air_temp_f=weather["temperature"],
-            wind_speed_mph=wind_mph,
-            wind_dir_deg=wind_dir,
-            tide_state=tide_state,
-        )
-        with st.expander("Conditions & Tackle Breakdown"):
-            st.write(
-                f"**Heading:** {info['projected_heading_deg']}° ({info['projected_heading_cardinal']}) | "
-                f"**Depth:** {info['holding_depth_ft']} ft"
-            )
-            st.write(f"**Structure:** {info['transition_zone']}")
-            st.write(
-                f"**Notes:** {info['explanations']['where_and_heading']} "
-                f"{info['explanations']['forage_and_tackle']}"
-            )
-
-
-if __name__ == "__main__":
-    run_fishing_app()
+    gust_txt = f" (gusts {wind_gusts:.1f} mph)" if wind_gusts is not None else ""
+    press_txt = f"{pressure_hpa:.0f} hPa" if pressure_hpa is not None else "Unavailable
