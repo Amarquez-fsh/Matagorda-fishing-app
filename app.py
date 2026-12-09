@@ -368,4 +368,117 @@ def main() -> None:
         )
         lon = st.number_input(
             "Longitude",
-            value=gps_lon if gps_
+            value=gps_lon if gps_lon is not None else DEFAULT_LON,
+            format="%.4f",
+            step=0.0050,
+        )
+
+        radius_nm = st.slider(
+            "Scan Radius (NM)",
+            min_value=0.5,
+            max_value=15.0,
+            value=3.0,
+            step=0.5,
+        )
+
+        fish_group = st.selectbox(
+            "Target Fish / Habitat Type",
+            options=["Inshore / Shallow", "Edge / Drop-Off", "Current / Channel"],
+            index=0,
+        )
+
+        selected_heatmaps = st.multiselect(
+            "Heat Map Layers",
+            options=[
+                "Inshore / Shallow",
+                "Edge / Drop-Off",
+                "Current / Channel",
+                "Bait & Current Zones",
+                "General Fish Activity",
+            ],
+            default=["Inshore / Shallow", "Edge / Drop-Off", "Bait & Current Zones"],
+        )
+
+        water_flow = st.selectbox(
+            "Water / Tide Movement",
+            options=["Rising / Incoming", "Falling / Outgoing", "Steady / Slack"],
+            index=0,
+        )
+
+        fetched = fetch_current_conditions(lat, lon)
+
+        wind_mph = st.slider(
+            "Wind Speed (mph)",
+            min_value=0.0,
+            max_value=35.0,
+            value=min(35.0, max(0.0, round(fetched["windspeed"], 1))),
+            step=0.5,
+        )
+        wind_dir = st.slider(
+            "Wind Direction (deg)",
+            min_value=0.0,
+            max_value=360.0,
+            value=min(360.0, max(0.0, round(fetched["winddirection"], 0))),
+            step=5.0,
+        )
+        zoom = st.slider("Map Zoom", min_value=8, max_value=15, value=12)
+        show_condition_points = st.checkbox("Show Condition Coordinates", value=True)
+        show_markers = st.checkbox("Show Spot Markers", value=True)
+
+    candidates = generate_local_candidates(
+        center_lat=lat,
+        center_lon=lon,
+        radius_nm=radius_nm,
+        wind_mph=wind_mph,
+        wind_dir=wind_dir,
+        water_flow=water_flow,
+    )
+
+    presence_info = evaluate_local_presence(
+        fish_group=fish_group,
+        candidates=candidates,
+        wind_mph=wind_mph,
+        water_flow=water_flow,
+        temp_f=fetched["temperature"],
+    )
+
+    if presence_info["present"]:
+        st.success(f"**{fish_group} Local Assessment:** {presence_info['status']} — {presence_info['reason']}")
+    else:
+        st.info(f"**{fish_group} Local Assessment:** {presence_info['status']} — {presence_info['reason']}")
+
+    st.caption(
+        f"Active Area: {loc_source} ({lat:.4f}, {lon:.4f}) | Radius: {radius_nm} NM | "
+        f"Air Temp: {fetched['temperature']:.1f}°F | Wind: {wind_mph:.1f} mph @ {wind_dir:.0f}° | Flow: {water_flow}"
+    )
+
+    fishing_map = build_map(
+        center_lat=lat,
+        center_lon=lon,
+        zoom=zoom,
+        selected_heatmaps=selected_heatmaps,
+        candidates=candidates,
+        radius_nm=radius_nm,
+        wind_mph=wind_mph,
+        wind_dir=wind_dir,
+        water_flow=water_flow,
+        presence_info=presence_info,
+        fish_group=fish_group,
+        show_markers=show_markers,
+        show_condition_points=show_condition_points,
+        loc_source=loc_source,
+    )
+
+    st_folium(fishing_map, width="100%", height=560, returned_objects=[])
+
+    if show_condition_points and candidates:
+        with st.expander("Condition-Driven Coordinates Around Active Area (Lat / Lon)"):
+            for idx, pt in enumerate(candidates, start=1):
+                st.write(
+                    f"**#{idx} — {pt['zone_type']}** | Score: **{pt['score']}/100** | "
+                    f"Coords: `{pt['lat']:.4f}, {pt['lon']:.4f}` ({pt['dist_nm']} NM) — {pt['note']}"
+                )
+
+
+if __name__ == "__main__":
+    main()
