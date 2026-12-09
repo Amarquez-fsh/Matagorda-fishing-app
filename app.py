@@ -290,8 +290,6 @@ def _fetch_weather_and_marine(lat: float, lon: float) -> dict[str, Any]:
         "wave_height_m": None,
         "swell_period_s": None,
         "ocean_current_kts": None,
-        "water_temp_f": None,
-        "salinity_psu": None,
     }
     try:
         w_url = (
@@ -336,7 +334,6 @@ def _fetch_weather_and_marine(lat: float, lon: float) -> dict[str, Any]:
             if mcur.get("swell_wave_period") is not None:
                 data["swell_period_s"] = float(mcur["swell_wave_period"])
             if mcur.get("ocean_current_velocity") is not None:
-                # Open-Meteo marine current velocity is in km/h; convert to knots
                 data["ocean_current_kts"] = round(
                     float(mcur["ocean_current_velocity"]) * 0.539957, 2
                 )
@@ -351,9 +348,12 @@ def _check_zone_fishability(
     lat: float, lon: float, mode: str, wave_height_m: float | None
 ) -> tuple[bool, str, str]:
     if mode == "Freshwater Mode":
-        return True, "Freshwater / Inland", f"Freshwater intelligence active near ({lat:.4f}, {lon:.4f})."
+        return (
+            True,
+            "Freshwater / Inland",
+            f"Freshwater intelligence active near ({lat:.4f}, {lon:.4f}).",
+        )
 
-    # Check nearby coastal/marine sample points for wave data
     pts = [
         (lat, lon),
         _offset_nm(lat, lon, 1.5, 90.0),
@@ -378,362 +378,188 @@ def _check_zone_fishability(
                 continue
 
     if found_wave is not None:
-        z_type = "Offshore / Pelagic" if (found_wave >= 1.2 or lat < 27.65) else "Bay / Inshore"
-        return True, z_type, f"Saltwater {z_type.lower()} zone near ({lat:.4f}, {lon:.4f}) — wave height {found_wave:.1f} m."
+        z_type = (
+            "Offshore / Pelagic"
+            if (found_wave >= 1.2 or lat < 27.65)
+            else "Bay / Inshore"
+        )
+        return (
+            True,
+            z_type,
+            f"Saltwater {z_type.lower()} zone near ({lat:.4f}, {lon:.4f}) — wave height {found_wave:.1f} m.",
+        )
 
     if (25.5 <= lat <= 29.8) and (-97.6 <= lon <= -93.8):
         dist_houston = _calc_nm(lat, lon, 29.7604, -95.3698)
         if dist_houston < 25.0 and lat > 29.62:
-            return False, "Inland / Non-Saltwater", f"Inland city area near ({lat:.4f}, {lon:.4f}) — saltwater heat map hidden."
-        return True, "Bay / Inshore", f"Gulf coastal/bay zone near ({lat:.4f}, {lon:.4f})."
+            return (
+                False,
+                "Inland / Non-Saltwater",
+                f"Inland city area near ({lat:.4f}, {lon:.4f}) — saltwater heat map hidden.",
+            )
+        return (
+            True,
+            "Bay / Inshore",
+            f"Gulf coastal/bay zone near ({lat:.4f}, {lon:.4f}).",
+        )
 
-    return False, "Inland / Non-Saltwater", f"No saltwater habitat detected at ({lat:.4f}, {lon:.4f}) — saltwater heat map hidden."
+    return (
+        False,
+        "Inland / Non-Saltwater",
+        f"No saltwater habitat detected at ({lat:.4f}, {lon:.4f}) — saltwater heat map hidden.",
+    )
 
 
 def _fmt_or_unavail(val: float | None, unit: str, fmt: str = ".1f") -> str:
     if val is None:
-        return "Unavailable (no live sensor)"
+        return "Unavailable (no sensor)"
     return f"{format(val, fmt)} {unit}".strip()
 
 
-def _build_species_heat_points(
+def _generate_all_candidate_spots(
     *,
     profile: SpeciesProfile,
     center_lat: float,
     center_lon: float,
     radius_nm: float,
-    wind_mph: float,
-    wind_dir: float,
-    tide_state: str,
-    clarity_level: str,
-) -> list[list[float]]:
-    downwind = _norm_deg(wind_dir + 180.0)
-    cross_a = _norm_deg(wind_dir + 90.0)
-    cross_b = _norm_deg(wind_dir + 270.0)
-    tide_match = (
-        (tide_state == "Incoming" and profile.favor_incoming_tide)
-        or (tide_state == "Outgoing" and not profile.favor_incoming_tide)
-    )
-    tide_mult = 1.2 if tide_match else (1.05 if tide_state != "Slack" else 0.85)
-    wind_mult = 1.18 if wind_mph >= 14.0 else 1.0
-    clarity_mult = 1.1 if clarity_level == "Stained / Choppy" and wind_mph >= 12.0 else 1.0
-
-    bearings = [downwind, cross_a, cross_b, wind_dir]
-    base_w = [0.92, 0.84, 0.80, 0.68]
-    pts: list[list[float]] = [[round(center_lat, 5), round(center_lon, 5), 0.60]]
-    for idx, (brng, bw) in enumerate(zip(bearings, base_w), start=1):
-        d_nm = round(max(0.2, radius_nm * (0.22 + 0.14 * idx)), 2)
-        p_lat, p_lon = _offset_nm(center_lat, center_lon, d_nm, brng)
-        w = min(1.0, round(bw * tide_mult * wind_mult * clarity_mult, 3))
-        pts.append([p_lat, p_lon, w])
-    return pts
-
-
-def _evaluate_species_intelligence(
-    *,
-    profile: SpeciesProfile,
-    lat: float,
-    lon: float,
-    radius_nm: float,
     zone_type: str,
     air_temp_f: float,
     wind_mph: float,
-    wind_gusts: float | None,
+    gusts_mph: float,
     wind_dir: float,
-    cloud_cover: float | None,
-    precip_in: float | None,
-    pressure_hpa: float | None,
+    cloud_pct: float,
+    precip_in: float,
+    pressure_hpa: float,
     tide_state: str,
+    tide_cycle: str,
+    moon_phase: str,
+    light_window: str,
     clarity_level: str,
-    period_label: str,
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
+    """Generates many small condition-scored candidate spots across bearings and distance rings."""
     downwind = _norm_deg(wind_dir + 180.0)
-    tide_bearing = downwind if tide_state == "Incoming" else (
-        _norm_deg(downwind + 180.0) if tide_state == "Outgoing" else _norm_deg(downwind + 90.0)
-    )
-
-    w_weight = 0.65 if profile.category == "Inshore" else 0.42
-    f_weight = 1.0 - w_weight
-    wind_factor = min(1.0, wind_mph / 20.0)
-    vx = w_weight * math.sin(math.radians(downwind)) * wind_factor + f_weight * math.sin(math.radians(tide_bearing)) * 0.7
-    vy = w_weight * math.cos(math.radians(downwind)) * wind_factor + f_weight * math.cos(math.radians(tide_bearing)) * 0.7
-    heading_deg = _norm_deg(math.degrees(math.atan2(vx, vy))) if math.hypot(vx, vy) > 1e-4 else downwind
+    bearings_12 = [i * 30.0 for i in range(12)]
+    rings = [0.22, 0.45, 0.70, 0.92]
 
     low_ft, high_ft = profile.typical_depth_ft
-    depth_ft = round((low_ft + high_ft) / 2.0, 1)
-    if wind_mph >= 16.0 and profile.category == "Inshore":
-        depth_ft = round(min(high_ft, depth_ft + 2.0), 1)
-    elif cloud_cover is not None and cloud_cover >= 70.0:
-        depth_ft = round(max(low_ft, depth_ft - 1.5), 1)
+    base_depth = (low_ft + high_ft) / 2.0
+    temp_low, temp_high = profile.preferred_temp_f
+    temp_ok = temp_low <= air_temp_f <= temp_high
 
+    spots: list[dict[str, Any]] = []
+    for r_idx, r_frac in enumerate(rings):
+        dist_nm = round(max(0.15, radius_nm * r_frac), 2)
+        for b_idx, brng in enumerate(bearings_12):
+            p_lat, p_lon = _offset_nm(center_lat, center_lon, dist_nm, brng)
+            struct_name = profile.structures[
+                (r_idx + b_idx) % len(profile.structures)
+            ]
+
+            ang_diff_downwind = abs(((brng - downwind + 180.0) % 360.0) - 180.0)
+            ang_diff_wind = abs(((brng - wind_dir + 180.0) % 360.0) - 180.0)
+
+            score = 62
+            if temp_ok:
+                score += 8
+            if wind_mph >= 14.0 and ang_diff_downwind <= 45.0:
+                score += 14
+            elif wind_mph < 14.0 and ang_diff_wind <= 60.0:
+                score += 10
+            if tide_state in ("Incoming", "Outgoing") and struct_name in (
+                "Channels",
+                "Passes",
+                "Current breaks",
+                "Drop-offs",
+                "Inlets",
+            ):
+                score += 11
+            if tide_cycle == "Spring Tide" and tide_state != "Slack":
+                score += 5
+            if light_window in ("Dawn / Civil Twilight", "Dusk / Civil Twilight", "Night"):
+                score += 5
+            if precip_in > 0.25:
+                score -= 6
+            if gusts_mph - wind_mph >= 10.0 and ang_diff_downwind > 60.0:
+                score -= 5
+
+            score = max(25, min(98, score))
+            est_depth = round(
+                max(
+                    low_ft,
+                    min(
+                        high_ft,
+                        base_depth
+                        + (r_idx - 1.5) * 1.6
+                        + (1.5 if wind_mph >= 16.0 else 0.0)
+                        - (1.2 if cloud_pct >= 70.0 else 0.0),
+                    ),
+                ),
+                1,
+            )
+
+            spots.append(
+                {
+                    "lat": p_lat,
+                    "lon": p_lon,
+                    "dist_nm": dist_nm,
+                    "bearing_deg": int(brng),
+                    "cardinal": _cardinal(brng),
+                    "structure": struct_name,
+                    "depth_ft": est_depth,
+                    "score": score,
+                    "reason": (
+                        f"{struct_name} ({_cardinal(brng)}, {dist_nm} NM, ~{est_depth} ft) | "
+                        f"Wind {wind_mph:.1f} mph (gusts {gusts_mph:.1f}), {tide_state} ({tide_cycle}), "
+                        f"{moon_phase}, {light_window}, {pressure_hpa:.0f} hPa."
+                    ),
+                }
+            )
+
+    return spots
+
+
+def _build_species_heat_points(
+    *,
+    profile: SpeciesProfile,
+    spots: list[dict[str, Any]],
+    center_lat: float,
+    center_lon: float,
+) -> list[list[float]]:
+    pts: list[list[float]] = [[round(center_lat, 5), round(center_lon, 5), 0.55]]
+    for sp in spots:
+        w = round(max(0.2, min(1.0, sp["score"] / 100.0)), 3)
+        pts.append([sp["lat"], sp["lon"], w])
+    return pts
+
+
+def _summarize_species(
+    *,
+    profile: SpeciesProfile,
+    spots: list[dict[str, Any]],
+    zone_type: str,
+    air_temp_f: float,
+    wind_mph: float,
+    gusts_mph: float,
+    wind_dir: float,
+    cloud_pct: float,
+    precip_in: float,
+    pressure_hpa: float,
+    tide_state: str,
+    tide_cycle: str,
+    moon_phase: str,
+    light_window: str,
+    clarity_level: str,
+    forecast_window: str,
+) -> dict[str, Any]:
+    ranked = sorted(spots, key=lambda x: x["score"], reverse=True)
+    top = ranked[0]
     is_stained = clarity_level == "Stained / Choppy" or wind_mph >= 14.0
     tackle = profile.lure_stained if is_stained else profile.lure_clear
 
-    # Multi-model suitability & activity scoring (distinct components)
     temp_low, temp_high = profile.preferred_temp_f
-    habitat_suitability = 86 if temp_low <= air_temp_f <= temp_high else 66
-    feeding_activity = 72
+    habitat_suitability = 88 if temp_low <= air_temp_f <= temp_high else 66
+    feeding_activity = 70
     if tide_state in ("Incoming", "Outgoing"):
-        feeding_activity += 14
-    if 6.0 <= wind_mph <= 18.0:
-        feeding_activity += 8
-    if precip_in is not None and precip_in > 0.25:
-        feeding_activity -= 8
-    feeding_activity = max(25, min(97, feeding_activity))
-
-    spot_lat, spot_lon = _offset_nm(center_lat := lat, center_lon := lon, round(max(0.3, radius_nm * 0.45), 2), heading_deg)
-    structure_focus = f"{profile.structures[0]} -> {profile.structures[1]}"
-
-    gust_txt = f" (gusts {wind_gusts:.1f} mph)" if wind_gusts is not None else ""
-    press_txt = f"{pressure_hpa:.0f} hPa" if pressure_hpa is not None else "Unavailable"
-
-    return {
-        "species": profile.common_name,
-        "scientific_name": profile.scientific_name,
-        "category": profile.category,
-        "period": period_label,
-        "spot_lat": spot_lat,
-        "spot_lon": spot_lon,
-        "heading_deg": round(heading_deg),
-        "heading_cardinal": _cardinal(heading_deg),
-        "depth_ft": depth_ft,
-        "structure_focus": structure_focus,
-        "habitat_suitability": habitat_suitability,
-        "feeding_activity": feeding_activity,
-        "forage_str": ", ".join(profile.forage[:3]),
-        "tackle": tackle,
-        "why_text": (
-            f"[{period_label} | {zone_type}] Target heading {round(heading_deg)}° ({_cardinal(heading_deg)}) "
-            f"near `{spot_lat:.4f}, {spot_lon:.4f}` around {depth_ft} ft along {structure_focus}. "
-            f"Wind is {wind_mph:.1f} mph{gust_txt} from {round(wind_dir)}° ({_cardinal(wind_dir)}), "
-            f"air temp {air_temp_f:.1f}°F, pressure {press_txt}, and {tide_state.lower()} tide."
-        ),
-    }
-
-
-def main() -> None:
-    st.title("Saltwater & Freshwater Fishing Intelligence")
-
-    if "anchor_lat" not in st.session_state:
-        st.session_state.anchor_lat = DEFAULT_LAT
-    if "anchor_lon" not in st.session_state:
-        st.session_state.anchor_lon = DEFAULT_LON
-    if "gps_applied" not in st.session_state:
-        st.session_state.gps_applied = False
-
-    with st.sidebar:
-        st.header("1. Location & Mode")
-        water_mode = st.radio(
-            "Fishing Mode",
-            options=["Saltwater Priority", "Freshwater Mode"],
-            index=0,
-        )
-        use_gps = st.checkbox("Use Device GPS Location", value=False)
-        if use_gps:
-            geo = get_geolocation()
-            if geo and "coords" in geo and not st.session_state.gps_applied:
-                st.session_state.anchor_lat = float(geo["coords"]["latitude"])
-                st.session_state.anchor_lon = float(geo["coords"]["longitude"])
-                st.session_state.gps_applied = True
-        else:
-            st.session_state.gps_applied = False
-
-        with st.form("location_form"):
-            in_lat = st.number_input(
-                "Latitude", value=float(st.session_state.anchor_lat), format="%.4f", step=0.0100
-            )
-            in_lon = st.number_input(
-                "Longitude", value=float(st.session_state.anchor_lon), format="%.4f", step=0.0100
-            )
-            if st.form_submit_button("Apply Coordinates"):
-                st.session_state.anchor_lat = float(in_lat)
-                st.session_state.anchor_lon = float(in_lon)
-
-        st.header("2. Multi-Species Selection")
-        available_species = [
-            name
-            for name, prof in SPECIES_DB.items()
-            if (water_mode == "Freshwater Mode" and prof.category == "Freshwater")
-            or (water_mode == "Saltwater Priority" and prof.category != "Freshwater")
-        ]
-        default_selection = (
-            ["Spotted Seatrout", "Redfish / Red Drum"]
-            if water_mode == "Saltwater Priority"
-            else ["Largemouth Bass"]
-        )
-        selected_species = st.multiselect(
-            "Select One or More Fish Types",
-            options=available_species,
-            default=[s for s in default_selection if s in available_species],
-        )
-        if not selected_species:
-            selected_species = [available_species[0]]
-
-        env = _fetch_weather_and_marine(
-            st.session_state.anchor_lat, st.session_state.anchor_lon
-        )
-
-        st.header("3. Weather, Ocean, Tide & Light")
-        wind_mph = st.slider(
-            "Wind Speed (mph)",
-            min_value=0.0,
-            max_value=35.0,
-            value=min(35.0, max(0.0, round(float(env["wind_speed_mph"]), 1))),
-            step=0.5,
-        )
-        wind_dir = st.slider(
-            "Wind Direction From (deg)",
-            min_value=0.0,
-            max_value=360.0,
-            value=min(360.0, max(0.0, round(float(env["wind_dir_deg"]), 0))),
-            step=5.0,
-        )
-        tide_state = st.selectbox(
-            "Tide / Flow Stage",
-            options=["Incoming", "Outgoing", "Slack"],
-            index=0,
-        )
-        clarity_level = st.selectbox(
-            "Water Clarity / Chop",
-            options=["Clear / Moderate", "Stained / Choppy"],
-            index=1 if wind_mph >= 14.0 else 0,
-        )
-        forecast_horizon = st.selectbox(
-            "Forecast Window",
-            options=["Current", "3-Hour", "6-Hour", "12-Hour", "Daily"],
-            index=0,
-        )
-        radius_nm = st.slider(
-            "Scan Radius (NM)", min_value=0.5, max_value=20.0, value=4.0, step=0.5
-        )
-        zoom = st.slider("Map Zoom", min_value=7, max_value=15, value=11)
-
-        with st.expander("Sensor & Marine Data Quality"):
-            st.caption(f"Air Temp (live): {env['air_temp_f']:.1f} °F")
-            st.caption(f"Wind Gusts (live): {_fmt_or_unavail(env['wind_gusts_mph'], 'mph')}")
-            st.caption(f"Barometric Pressure (live): {_fmt_or_unavail(env['pressure_hpa'], 'hPa', '.0f')}")
-            st.caption(f"Cloud Cover (live): {_fmt_or_unavail(env['cloud_cover_pct'], '%', '.0f')}")
-            st.caption(f"Wave Height (live marine): {_fmt_or_unavail(env['wave_height_m'], 'm')}")
-            st.caption(f"Ocean Current (live marine): {_fmt_or_unavail(env['ocean_current_kts'], 'kts', '.2f')}")
-            st.caption("Water Temp / Salinity / DO / Bathymetry: Unavailable (no live sensor)")
-
-    c_lat = float(st.session_state.anchor_lat)
-    c_lon = float(st.session_state.anchor_lon)
-    has_water, zone_type, zone_msg = _check_zone_fishability(
-        c_lat, c_lon, water_mode, env["wave_height_m"]
-    )
-
-    if not has_water:
-        st.warning(f"**Heat Maps & Fish Spots Hidden:** {zone_msg}")
-    else:
-        st.success(f"**{zone_type} ({forecast_horizon}):** {zone_msg}")
-
-    m = folium.Map(
-        location=[c_lat, c_lon],
-        zoom_start=zoom,
-        tiles="OpenStreetMap",
-        control_scale=True,
-    )
-    folium.Marker(
-        location=[c_lat, c_lon],
-        tooltip=f"Active Area ({c_lat:.4f}, {c_lon:.4f})",
-        icon=folium.Icon(
-            color="blue" if has_water else "gray", icon="crosshairs", prefix="fa"
-        ),
-    ).add_to(m)
-
-    species_reports: list[dict[str, Any]] = []
-    if has_water:
-        palette = [
-            {0.2: "blue", 0.5: "lime", 0.8: "orange", 1.0: "red"},
-            {0.2: "cyan", 0.5: "teal", 0.8: "yellow", 1.0: "magenta"},
-            {0.2: "lightblue", 0.5: "green", 0.8: "gold", 1.0: "darkred"},
-        ]
-        for idx, sp_name in enumerate(selected_species):
-            prof = SPECIES_DB[sp_name]
-            rep = _evaluate_species_intelligence(
-                profile=prof,
-                lat=c_lat,
-                lon=c_lon,
-                radius_nm=radius_nm,
-                zone_type=zone_type,
-                air_temp_f=float(env["air_temp_f"]),
-                wind_mph=wind_mph,
-                wind_gusts=env["wind_gusts_mph"],
-                wind_dir=wind_dir,
-                cloud_cover=env["cloud_cover_pct"],
-                precip_in=env["precip_in"],
-                pressure_hpa=env["pressure_hpa"],
-                tide_state=tide_state,
-                clarity_level=clarity_level,
-                period_label=forecast_horizon,
-            )
-            species_reports.append(rep)
-
-            heat_pts = _build_species_heat_points(
-                profile=prof,
-                center_lat=c_lat,
-                center_lon=c_lon,
-                radius_nm=radius_nm,
-                wind_mph=wind_mph,
-                wind_dir=wind_dir,
-                tide_state=tide_state,
-                clarity_level=clarity_level,
-            )
-            HeatMap(
-                heat_pts,
-                name=f"{sp_name} Heat Map",
-                radius=32,
-                blur=24,
-                min_opacity=0.38,
-                max_zoom=16,
-                gradient=palette[idx % len(palette)],
-            ).add_to(m)
-
-            folium.CircleMarker(
-                location=[rep["spot_lat"], rep["spot_lon"]],
-                radius=9,
-                color="#16a34a" if rep["feeding_activity"] >= 75 else "#d97706",
-                fill=True,
-                fill_color="#16a34a" if rep["feeding_activity"] >= 75 else "#d97706",
-                fill_opacity=0.88,
-                tooltip=f"{sp_name} | Activity {rep['feeding_activity']}%",
-                popup=folium.Popup(
-                    f"<b>{sp_name}</b><br>"
-                    f"Suitability: {rep['habitat_suitability']}% | Activity: {rep['feeding_activity']}%<br>"
-                    f"Depth: ~{rep['depth_ft']} ft | Structure: {rep['structure_focus']}<br>"
-                    f"Coords: {rep['spot_lat']:.4f}, {rep['spot_lon']:.4f}",
-                    max_width=260,
-                ),
-            ).add_to(m)
-
-        folium.LayerControl(collapsed=False).add_to(m)
-
-    st_folium(
-        m,
-        key="fishing_intelligence_map",
-        width="100%",
-        height=540,
-        returned_objects=[],
-    )
-
-    if has_water and species_reports:
-        with st.expander("Multi-Species Intelligence, Forage & Tackle Breakdown", expanded=True):
-            for rep in species_reports:
-                st.markdown(f"### {rep['species']} (*{rep['scientific_name']}*) — {rep['category']}")
-                st.write(
-                    f"**Habitat Suitability:** {rep['habitat_suitability']}% | "
-                    f"**Feeding Activity:** {rep['feeding_activity']}% | "
-                    f"**Target Depth:** ~{rep['depth_ft']} ft | "
-                    f"**Structure:** {rep['structure_focus']}"
-                )
-                st.write(
-                    f"**Forage:** {rep['forage_str']} | "
-                    f"**Lure / Bait:** {rep['tackle']['bait_lure']} "
-                    f"({rep['tackle']['color']}, {rep['tackle']['size_weight']}) — {rep['tackle']['presentation']}"
-                )
-                st.caption(rep["why_text"])
-
-
-if __name__ == "__main__":
-    main()
+        feeding_activity += 13
+    if tide_cycle == "Spring Tide":
+        feeding_
