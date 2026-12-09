@@ -476,4 +476,111 @@ def run_fishing_app() -> None:
         radius_nm = st.slider(
             "Scan Radius (NM)", min_value=0.5, max_value=20.0, value=4.0, step=0.5
         )
-        zoom = st.slider("Map Zoom", min_value=7, max_value
+        zoom = st.slider("Map Zoom", min_value=7, max_value=15, value=11)
+
+        weather = _fetch_weather(st.session_state.map_lat, st.session_state.map_lon)
+        wind_mph = st.slider(
+            "Wind Speed (mph)",
+            min_value=0.0,
+            max_value=35.0,
+            value=min(35.0, max(0.0, round(weather["windspeed"], 1))),
+            step=0.5,
+        )
+        wind_dir = st.slider(
+            "Wind Direction (deg)",
+            min_value=0.0,
+            max_value=360.0,
+            value=min(360.0, max(0.0, round(weather["winddirection"], 0))),
+            step=5.0,
+        )
+
+    c_lat = float(st.session_state.map_lat)
+    c_lon = float(st.session_state.map_lon)
+    has_water, zone_type, zone_msg = _check_water_zone(c_lat, c_lon)
+    spots = _spot_points(
+        c_lat, c_lon, zone_type, radius_nm, wind_mph, wind_dir, tide_state
+    )
+
+    if not has_water:
+        st.warning(f"**No Fish Heat Map Shown:** {zone_msg}")
+    else:
+        st.success(f"**{species_key} — {zone_type}:** {zone_msg}")
+
+    m = folium.Map(
+        location=[c_lat, c_lon], zoom_start=zoom, tiles="OpenStreetMap", control_scale=True
+    )
+    folium.Marker(
+        location=[c_lat, c_lon],
+        tooltip=f"Viewed Area ({c_lat:.4f}, {c_lon:.4f})",
+        icon=folium.Icon(
+            color="blue" if has_water else "gray", icon="crosshairs", prefix="fa"
+        ),
+    ).add_to(m)
+
+    if has_water:
+        HeatMap(
+            _heat_points(c_lat, c_lon, radius_nm, wind_mph, wind_dir, tide_state),
+            name="Fish Activity Heat Map",
+            radius=32,
+            blur=24,
+            min_opacity=0.4,
+            max_zoom=16,
+        ).add_to(m)
+        for pt in spots:
+            good = pt["score"] >= 80
+            color = "#16a34a" if good else "#d97706"
+            folium.CircleMarker(
+                location=[pt["lat"], pt["lon"]],
+                radius=9 if good else 7,
+                color=color,
+                fill=True,
+                fill_color=color,
+                fill_opacity=0.85,
+                tooltip=f"{pt['label']} (Score {pt['score']})",
+                popup=folium.Popup(
+                    f"<b>{pt['label']}</b><br>Score: {pt['score']}/100<br>"
+                    f"Coords: {pt['lat']:.4f}, {pt['lon']:.4f} ({pt['dist_nm']} NM)",
+                    max_width=240,
+                ),
+            ).add_to(m)
+        folium.LayerControl(collapsed=False).add_to(m)
+
+    out = st_folium(
+        m,
+        key="fishing_map",
+        width="100%",
+        height=540,
+        returned_objects=["center"],
+    )
+    if isinstance(out, dict) and isinstance(out.get("center"), dict):
+        n_lat = float(out["center"].get("lat", c_lat))
+        n_lon = float(out["center"].get("lng", c_lon))
+        if _calc_nm(c_lat, c_lon, n_lat, n_lon) >= 0.25:
+            st.session_state.map_lat = n_lat
+            st.session_state.map_lon = n_lon
+
+    if has_water:
+        info = evaluate_conditions_and_intelligence(
+            species_key=species_key,
+            lat=c_lat,
+            lon=c_lon,
+            radius_nm=radius_nm,
+            air_temp_f=weather["temperature"],
+            wind_speed_mph=wind_mph,
+            wind_dir_deg=wind_dir,
+            tide_state=tide_state,
+        )
+        with st.expander("Conditions & Tackle Breakdown"):
+            st.write(
+                f"**Heading:** {info['projected_heading_deg']}° ({info['projected_heading_cardinal']}) | "
+                f"**Depth:** {info['holding_depth_ft']} ft"
+            )
+            st.write(f"**Structure:** {info['transition_zone']}")
+            st.write(
+                f"**Notes:** {info['explanations']['where_and_heading']} "
+                f"{info['explanations']['forage_and_tackle']}"
+            )
+
+
+if __name__ == "__main__":
+    run_fishing_app()
