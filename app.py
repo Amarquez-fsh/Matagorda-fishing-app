@@ -12,12 +12,9 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-DEFAULT_LAT = 27.8339
-DEFAULT_LON = -97.0611
-
-LUBBOCK_LAT = 33.5779
-LUBBOCK_LON = -101.8552
-LUBBOCK_EXCLUSION_NM = 35.0
+# Default starting view: Matagorda Bay area
+DEFAULT_LAT = 28.6943
+DEFAULT_LON = -95.9681
 
 
 def calculate_nautical_miles(
@@ -54,195 +51,155 @@ def offset_coords_nm(
 
 
 @st.cache_data(ttl=1800)
-def check_water_and_conditions(lat: float, lon: float) -> dict:
-    result = {
+def fetch_weather(lat: float, lon: float) -> dict:
+    fallback = {
         "temperature": 72.0,
         "windspeed": 10.0,
         "winddirection": 135.0,
-        "has_water": False,
-        "reason": "Checking location...",
     }
-
     try:
-        weather_url = (
+        url = (
             f"https://api.open-meteo.com/v1/forecast"
-            f"?latitude={lat}&longitude={lon}&current_weather=true"
+            f"?latitude={lat:.4f}&longitude={lon:.4f}&current_weather=true"
         )
-        w_res = requests.get(weather_url, timeout=6)
-        w_res.raise_for_status()
-        current = w_res.json().get("current_weather", {})
-        result["temperature"] = float(
-            current.get("temperature", result["temperature"])
-        )
-        result["windspeed"] = float(current.get("windspeed", result["windspeed"]))
-        result["winddirection"] = float(
-            current.get("winddirection", result["winddirection"])
-        )
+        res = requests.get(url, timeout=6)
+        res.raise_for_status()
+        cur = res.json().get("current_weather", {})
+        return {
+            "temperature": float(cur.get("temperature", fallback["temperature"])),
+            "windspeed": float(cur.get("windspeed", fallback["windspeed"])),
+            "winddirection": float(cur.get("winddirection", fallback["winddirection"])),
+        }
     except Exception:
-        pass
+        return fallback
 
-    dist_lubbock = calculate_nautical_miles(lat, lon, LUBBOCK_LAT, LUBBOCK_LON)
-    if dist_lubbock <= LUBBOCK_EXCLUSION_NM:
-        result["has_water"] = False
-        result["reason"] = (
-            f"Location ({lat:.4f}, {lon:.4f}) is in the Lubbock area ({dist_lubbock} NM away). "
-            "No fish habitat heat map shown here."
+
+@st.cache_data(ttl=1800)
+def evaluate_fishable_water(lat: float, lon: float) -> tuple[bool, str, str]:
+    """
+    Determines whether (lat, lon) is over fishable water (bay, pass, shoreline, or offshore)
+    and classifies the zone ('Offshore / Gulf', 'Bay / Coastal', or 'Dry Land / Non-Fishable').
+    """
+    # Check Open-Meteo Marine API at the exact coordinate and nearby sample points
+    sample_points = [
+        (lat, lon),
+        offset_coords_nm(lat, lon, 1.5, 90.0),
+        offset_coords_nm(lat, lon, 1.5, 135.0),
+        offset_coords_nm(lat, lon, 1.5, 180.0),
+    ]
+
+    wave_hits = 0
+    latest_wave = None
+    for s_lat, s_lon in sample_points:
+        try:
+            m_url = (
+                f"https://marine-api.open-meteo.com/v1/marine"
+                f"?latitude={s_lat:.4f}&longitude={s_lon:.4f}&current=wave_height"
+            )
+            m_res = requests.get(m_url, timeout=5)
+            if m_res.status_code == 200:
+                wh = m_res.json().get("current", {}).get("wave_height")
+                if wh is not None:
+                    wave_hits += 1
+                    latest_wave = float(wh)
+        except Exception:
+            continue
+
+    # Check if well offshore in the Gulf of Mexico (south/southeast of Texas barrier islands)
+    is_gulf_band = (25.5 <= lat <= 29.8) and (-97.6 <= lon <= -93.8)
+
+    if wave_hits >= 1 and latest_wave is not None:
+        zone = "Offshore / Gulf" if latest_wave >= 1.2 or lat < 27.65 else "Bay / Coastal"
+        return (
+            True,
+            zone,
+            f"Fishable {zone.lower()} detected near ({lat:.4f}, {lon:.4f}) — wave height: {latest_wave:.1f} m.",
         )
-        return result
 
-    try:
-        marine_url = (
-            f"https://marine-api.open-meteo.com/v1/marine"
-            f"?latitude={lat}&longitude={lon}&current=wave_height"
+    # Texas/Gulf coastal bay & pass corridor (Matagorda, Port Aransas, Corpus Christi, Galveston, etc.)
+    if is_gulf_band:
+        # Exclude clearly inland cities like Houston/San Antonio/Austin
+        dist_houston = calculate_nautical_miles(lat, lon, 29.7604, -95.3698)
+        if dist_houston < 25.0 and lat > 29.62:
+            return (
+                False,
+                "Dry Land / Non-Fishable",
+                f"Inland / city area near ({lat:.4f}, {lon:.4f}) — no fish heat map shown over land.",
+            )
+        return (
+            True,
+            "Bay / Coastal",
+            f"Coastal/bay fishing waters active near ({lat:.4f}, {lon:.4f}).",
         )
-        m_res = requests.get(marine_url, timeout=6)
-        if m_res.status_code == 200:
-            m_data = m_res.json()
-            wave_val = m_data.get("current", {}).get("wave_height")
-            if wave_val is not None:
-                result["has_water"] = True
-                result["reason"] = (
-                    f"Coastal/marine water detected near ({lat:.4f}, {lon:.4f}) "
-                    f"(wave height: {wave_val} m)."
-                )
-                return result
-    except Exception:
-        pass
 
-    if 25.0 <= lat <= 30.5 and -98.0 <= lon <= -93.5:
-        result["has_water"] = True
-        result["reason"] = (
-            f"Coastal zone active near ({lat:.4f}, {lon:.4f}). "
-            "Generating heat map and condition points for this area."
-        )
-        return result
-
-    result["has_water"] = False
-    result["reason"] = (
-        f"No coastal/marine fishing zone detected at ({lat:.4f}, {lon:.4f}). "
-        "Heat map hidden for this area."
+    return (
+        False,
+        "Dry Land / Non-Fishable",
+        f"No fishable coastal/marine water detected at ({lat:.4f}, {lon:.4f}) — heat map hidden.",
     )
-    return result
 
 
-def generate_area_candidates(
+def generate_candidates_for_area(
     center_lat: float,
     center_lon: float,
+    zone_type: str,
     radius_nm: float,
     wind_mph: float,
     wind_dir: float,
     water_flow: str,
 ) -> list[dict]:
-    leeward_bearing = (wind_dir + 180.0) % 360.0
+    leeward = (wind_dir + 180.0) % 360.0
     cross_a = (wind_dir + 90.0) % 360.0
     cross_b = (wind_dir + 270.0) % 360.0
 
-    specs = [
-        {
-            "bearing": leeward_bearing,
-            "dist_factor": 0.40,
-            "zone_type": "Leeward / Wind-Sheltered Pocket",
-            "species_fit": {
-                "Redfish / Inshore": 0.92,
-                "Trout / Open & Edge": 0.55,
-                "Flounder / Pass & Cut": 0.58,
-            },
-            "note": "Sheltered from direct wind chop; holds fish when wind builds.",
-        },
-        {
-            "bearing": wind_dir,
-            "dist_factor": 0.50,
-            "zone_type": "Windward / Bait Push Zone",
-            "species_fit": {
-                "Redfish / Inshore": 0.74,
-                "Trout / Open & Edge": 0.86,
-                "Flounder / Pass & Cut": 0.65,
-            },
-            "note": "Wind pushes bait along edges, jetties, and shorelines.",
-        },
-        {
-            "bearing": cross_a,
-            "dist_factor": 0.48,
-            "zone_type": "Channel / Depth Transition",
-            "species_fit": {
-                "Redfish / Inshore": 0.60,
-                "Trout / Open & Edge": 0.93,
-                "Flounder / Pass & Cut": 0.78,
-            },
-            "note": "Depth breakline where predators stage along moving water.",
-        },
-        {
-            "bearing": cross_b,
-            "dist_factor": 0.60,
-            "zone_type": "Pass / Current Funnel",
-            "species_fit": {
-                "Redfish / Inshore": 0.78,
-                "Trout / Open & Edge": 0.72,
-                "Flounder / Pass & Cut": 0.94,
-            },
-            "note": "Strong flow corridor; concentrates bait and ambush fish.",
-        },
-        {
-            "bearing": (leeward_bearing + 35.0) % 360.0,
-            "dist_factor": 0.32,
-            "zone_type": "Flat / Grass & Structure Edge",
-            "species_fit": {
-                "Redfish / Inshore": 0.88,
-                "Trout / Open & Edge": 0.66,
-                "Flounder / Pass & Cut": 0.62,
-            },
-            "note": "Shallow margin; productive across light-to-moderate wind.",
-        },
-        {
-            "bearing": (wind_dir + 45.0) % 360.0,
-            "dist_factor": 0.70,
-            "zone_type": "Outward Reef / Drift Line",
-            "species_fit": {
-                "Redfish / Inshore": 0.58,
-                "Trout / Open & Edge": 0.85,
-                "Flounder / Pass & Cut": 0.74,
-            },
-            "note": "Drift/structure contour; responds to wind drift and tide.",
-        },
-    ]
+    if zone_type == "Offshore / Gulf":
+        templates = [
+            (135.0, 0.55, "Offshore Temperature / Current Edge", {"Redfish / Inshore": 0.45, "Trout / Pelagic & Reef": 0.92, "Flounder / Structure & Pass": 0.50}, "Offshore current/color break where pelagic predators and structure fish hold."),
+            (wind_dir, 0.65, "Upwind / Downwind Drift Line", {"Redfish / Inshore": 0.40, "Trout / Pelagic & Reef": 0.88, "Flounder / Structure & Pass": 0.55}, "Active drift line along wind axis; tracks surface/midwater activity."),
+            (cross_a, 0.50, "Rig / Reef / Bottom Structure Zone", {"Redfish / Inshore": 0.50, "Trout / Pelagic & Reef": 0.94, "Flounder / Structure & Pass": 0.70}, "Structure/contour edge holding fish out of heavy main current."),
+            (cross_b, 0.70, "Deep Water Drop / Rips", {"Redfish / Inshore": 0.35, "Trout / Pelagic & Reef": 0.86, "Flounder / Structure & Pass": 0.60}, "Convergence/rip line concentrating baitfish."),
+        ]
+    else:
+        templates = [
+            (leeward, 0.42, "Leeward / Wind-Protected Flat or Shoreline", {"Redfish / Inshore": 0.94, "Trout / Pelagic & Reef": 0.58, "Flounder / Structure & Pass": 0.62}, "Sheltered from wind chop; holds fish when bay winds build."),
+            (wind_dir, 0.52, "Windward / Bait Push Edge", {"Redfish / Inshore": 0.75, "Trout / Pelagic & Reef": 0.88, "Flounder / Structure & Pass": 0.68}, "Wind pushes bait along grass edges, shell, and shorelines."),
+            (cross_a, 0.48, "Channel / Depth Breakline", {"Redfish / Inshore": 0.62, "Trout / Pelagic & Reef": 0.93, "Flounder / Structure & Pass": 0.80}, "Depth transition along channel/drop-off where fish stage."),
+            (cross_b, 0.60, "Pass / Cut / Moving-Water Funnel", {"Redfish / Inshore": 0.82, "Trout / Pelagic & Reef": 0.74, "Flounder / Structure & Pass": 0.95}, "Moving water funnels bait; top spot during incoming/outgoing flow."),
+            ((leeward + 35.0) % 360.0, 0.35, "Shell / Grass / Cover Margin", {"Redfish / Inshore": 0.89, "Trout / Pelagic & Reef": 0.70, "Flounder / Structure & Pass": 0.66}, "Shallow structure/margin feeding zone."),
+        ]
 
-    results = []
-    for s in specs:
-        dist_nm = round(max(0.15, radius_nm * s["dist_factor"]), 2)
-        p_lat, p_lon = offset_coords_nm(center_lat, center_lon, dist_nm, s["bearing"])
+    flow_active = water_flow in ("Incoming / Rising", "Outgoing / Falling")
+    spots = []
+    for brng, factor, label, fit, note in templates:
+        dist_nm = round(max(0.2, radius_nm * factor), 2)
+        p_lat, p_lon = offset_coords_nm(center_lat, center_lon, dist_nm, brng)
 
-        score = 65
-        if wind_mph >= 15.0 and "Leeward" in s["zone_type"]:
-            score += 24
-        elif wind_mph < 12.0 and (
-            "Channel" in s["zone_type"] or "Reef" in s["zone_type"]
-        ):
-            score += 18
-
-        if (
-            water_flow in ("Incoming / Rising", "Outgoing / Falling")
-            and "Pass" in s["zone_type"]
-        ):
+        score = 68
+        if wind_mph >= 15.0 and ("Leeward" in label or "Protected" in label):
             score += 22
-        elif water_flow == "Slack / Steady" and "Flat" in s["zone_type"]:
-            score += 12
+        elif wind_mph < 12.0 and ("Channel" in label or "Offshore" in label or "Drift" in label):
+            score += 16
+        if flow_active and ("Pass" in label or "Current" in label or "Break" in label):
+            score += 20
+        elif not flow_active and ("Protected" in label or "Margin" in label):
+            score += 10
 
-        results.append(
+        spots.append(
             {
                 "lat": p_lat,
                 "lon": p_lon,
                 "dist_nm": dist_nm,
-                "zone_type": s["zone_type"],
-                "species_fit": s["species_fit"],
+                "zone_label": label,
+                "species_fit": fit,
                 "score": min(98, score),
-                "note": s["note"],
+                "note": note,
             }
         )
 
-    return sorted(results, key=lambda x: x["score"], reverse=True)
+    return sorted(spots, key=lambda x: x["score"], reverse=True)
 
 
-def build_area_heatmap(
+def build_heatmap_points(
     layer_name: str,
     center_lat: float,
     center_lon: float,
@@ -251,106 +208,87 @@ def build_area_heatmap(
     wind_dir: float,
     water_flow: str,
 ) -> list[list[float]]:
-    flow_boost = 1.2 if water_flow != "Slack / Steady" else 0.9
-    wind_boost = 1.2 if wind_mph >= 14.0 else 1.0
+    flow_mult = 1.2 if water_flow != "Slack / Steady" else 0.9
+    wind_mult = 1.2 if wind_mph >= 14.0 else 1.0
 
     if layer_name == "Redfish / Inshore":
-        bearings = [
-            (wind_dir + 180.0) % 360.0,
-            (wind_dir + 145.0) % 360.0,
-            (wind_dir + 215.0) % 360.0,
-            wind_dir,
-        ]
-        weights = [0.95 * wind_boost, 0.82 * wind_boost, 0.76 * wind_boost, 0.65]
-    elif layer_name == "Trout / Open & Edge":
-        bearings = [
-            (wind_dir + 90.0) % 360.0,
-            (wind_dir + 270.0) % 360.0,
-            (wind_dir + 45.0) % 360.0,
-            (wind_dir + 135.0) % 360.0,
-        ]
-        weights = [0.92, 0.85, 0.78, 0.70]
-    elif layer_name == "Flounder / Pass & Cut":
-        bearings = [
-            (wind_dir + 270.0) % 360.0,
-            (wind_dir + 90.0) % 360.0,
-            (wind_dir + 315.0) % 360.0,
-            (wind_dir + 180.0) % 360.0,
-        ]
-        weights = [0.95 * flow_boost, 0.82 * flow_boost, 0.74 * flow_boost, 0.60]
+        bearings = [(wind_dir + 180.0) % 360.0, (wind_dir + 140.0) % 360.0, (wind_dir + 220.0) % 360.0, wind_dir]
+        weights = [0.95 * wind_mult, 0.82 * wind_mult, 0.78 * wind_mult, 0.65]
+    elif layer_name == "Trout / Pelagic & Reef":
+        bearings = [(wind_dir + 90.0) % 360.0, (wind_dir + 270.0) % 360.0, (wind_dir + 45.0) % 360.0, (wind_dir + 135.0) % 360.0]
+        weights = [0.92, 0.85, 0.78, 0.72]
+    elif layer_name == "Flounder / Structure & Pass":
+        bearings = [(wind_dir + 270.0) % 360.0, (wind_dir + 90.0) % 360.0, (wind_dir + 315.0) % 360.0, (wind_dir + 180.0) % 360.0]
+        weights = [0.95 * flow_mult, 0.82 * flow_mult, 0.75 * flow_mult, 0.62]
     elif layer_name == "Bait & Current Zones":
-        bearings = [
-            wind_dir,
-            (wind_dir + 90.0) % 360.0,
-            (wind_dir + 270.0) % 360.0,
-            (wind_dir + 180.0) % 360.0,
-        ]
-        weights = [0.92 * flow_boost, 0.82, 0.80 * flow_boost, 0.68]
+        bearings = [wind_dir, (wind_dir + 90.0) % 360.0, (wind_dir + 270.0) % 360.0, (wind_dir + 180.0) % 360.0]
+        weights = [0.92 * flow_mult, 0.82, 0.80 * flow_mult, 0.68]
     else:
-        bearings = [
-            (wind_dir + 180.0) % 360.0,
-            (wind_dir + 90.0) % 360.0,
-            wind_dir,
-            (wind_dir + 270.0) % 360.0,
-        ]
-        weights = [0.90 * wind_boost, 0.85, 0.78, 0.82 * flow_boost]
+        bearings = [(wind_dir + 180.0) % 360.0, (wind_dir + 90.0) % 360.0, wind_dir, (wind_dir + 270.0) % 360.0]
+        weights = [0.90 * wind_mult, 0.85, 0.78, 0.82 * flow_mult]
 
-    pts = [[center_lat, center_lon, 0.55]]
+    heat_pts = [
+        [round(center_lat, 5), round(center_lon, 5), 0.65],
+    ]
     for idx, (brng, w) in enumerate(zip(bearings, weights), start=1):
-        d_nm = max(0.12, radius_nm * (0.22 + 0.15 * idx))
+        d_nm = max(0.15, radius_nm * (0.22 + 0.14 * idx))
         p_lat, p_lon = offset_coords_nm(center_lat, center_lon, d_nm, brng)
-        pts.append([p_lat, p_lon, min(1.0, round(w, 3))])
-    return pts
+        heat_pts.append([p_lat, p_lon, round(min(1.0, max(0.2, w)), 3)])
+
+    return heat_pts
 
 
-def evaluate_presence(
-    fish_group: str,
-    candidates: list[dict],
+def evaluate_fish_presence(
+    fish_type: str,
+    has_water: bool,
+    zone_type: str,
+    spots: list[dict],
     wind_mph: float,
     water_flow: str,
     temp_f: float,
 ) -> dict:
-    top_spot = candidates[0]
-    fit = top_spot["species_fit"].get(fish_group, 0.65)
-    cond_score = top_spot["score"]
-    temp_penalty = 12 if (temp_f < 45.0 or temp_f > 95.0) else 0
-    combined = int(
-        max(15, min(97, round((fit * 100 * 0.55) + (cond_score * 0.45) - temp_penalty)))
-    )
-    likely = combined >= 55
+    if not has_water:
+        return {
+            "present": False,
+            "confidence": 0,
+            "label": "No Fish Habitat Here",
+            "detail": f"Zone classified as {zone_type}. Heat map and fish markers are hidden.",
+        }
+
+    top = spots[0]
+    fit = top["species_fit"].get(fish_type, 0.65)
+    temp_adj = -12 if (temp_f < 45.0 or temp_f > 95.0) else 0
+    pct = int(max(20, min(97, round((fit * 100 * 0.55) + (top["score"] * 0.45) + temp_adj))))
 
     return {
-        "likely": likely,
-        "confidence": combined,
-        "status": f"Fish Likely Here ({combined}%)"
-        if likely
-        else f"Lower Activity ({combined}%)",
-        "reason": (
-            f"Strongest local zone is {top_spot['zone_type']} at "
-            f"`{top_spot['lat']:.4f}, {top_spot['lon']:.4f}` ({top_spot['dist_nm']} NM) "
-            f"under {wind_mph:.1f} mph wind, {temp_f:.1f}°F, and {water_flow.lower()}."
+        "present": pct >= 55,
+        "confidence": pct,
+        "label": f"Fish Likely Present ({pct}%)" if pct >= 55 else f"Moderate / Lower Activity ({pct}%)",
+        "detail": (
+            f"Area: {zone_type} | Top zone: {top['zone_label']} at `{top['lat']:.4f}, {top['lon']:.4f}` "
+            f"({top['dist_nm']} NM) | Wind {wind_mph:.1f} mph, {temp_f:.1f}°F, {water_flow.lower()}."
         ),
     }
 
 
-def build_map(
+def create_map(
     center_lat: float,
     center_lon: float,
     zoom: int,
     has_water: bool,
-    selected_heatmaps: list[str],
-    candidates: list[dict],
+    zone_type: str,
+    selected_layers: list[str],
+    spots: list[dict],
     radius_nm: float,
     wind_mph: float,
     wind_dir: float,
     water_flow: str,
-    presence_info: dict,
-    fish_group: str,
+    presence: dict,
+    fish_type: str,
     show_markers: bool,
-    show_condition_points: bool,
-    loc_source: str,
+    show_coords: bool,
 ) -> folium.Map:
-    fishing_map = folium.Map(
+    m = folium.Map(
         location=[center_lat, center_lon],
         zoom_start=zoom,
         tiles="OpenStreetMap",
@@ -359,54 +297,54 @@ def build_map(
 
     folium.Marker(
         location=[center_lat, center_lon],
-        tooltip=f"Active Area Center ({loc_source})",
+        tooltip=f"Viewed Area ({center_lat:.4f}, {center_lon:.4f})",
         popup=folium.Popup(
-            f"<b>Active Area Center ({loc_source})</b><br>"
+            f"<b>Viewed Area</b><br>"
             f"Coords: {center_lat:.4f}, {center_lon:.4f}<br>"
-            f"Wind: {wind_mph:.1f} mph @ {wind_dir:.0f}°",
-            max_width=250,
+            f"Zone: {zone_type}<br>"
+            f"<b>{fish_type}:</b> {presence['label']}",
+            max_width=260,
         ),
         icon=folium.Icon(
-            color="gray"
-            if not has_water
-            else ("blue" if presence_info["likely"] else "orange"),
+            color="gray" if not has_water else ("blue" if presence["present"] else "orange"),
             icon="crosshairs",
             prefix="fa",
         ),
-    ).add_to(fishing_map)
+    ).add_to(m)
 
     if not has_water:
-        return fishing_map
+        return m
 
-    gradients = {
+    color_maps = {
         "Redfish / Inshore": {0.2: "blue", 0.5: "lime", 0.8: "orange", 1.0: "red"},
-        "Trout / Open & Edge": {0.2: "cyan", 0.5: "teal", 0.8: "yellow", 1.0: "magenta"},
-        "Flounder / Pass & Cut": {0.2: "lightblue", 0.5: "green", 0.8: "gold", 1.0: "darkred"},
+        "Trout / Pelagic & Reef": {0.2: "cyan", 0.5: "teal", 0.8: "yellow", 1.0: "magenta"},
+        "Flounder / Structure & Pass": {0.2: "lightblue", 0.5: "green", 0.8: "gold", 1.0: "darkred"},
         "Bait & Current Zones": {0.2: "purple", 0.5: "blue", 0.8: "cyan", 1.0: "yellow"},
         "General Fish Activity": {0.2: "navy", 0.5: "green", 0.8: "orange", 1.0: "red"},
     }
 
-    for layer in selected_heatmaps:
-        heat_data = build_area_heatmap(
+    for layer in selected_layers:
+        pts = build_heatmap_points(
             layer, center_lat, center_lon, radius_nm, wind_mph, wind_dir, water_flow
         )
-        HeatMap(
-            heat_data,
-            name=f"{layer} Heat Map",
-            radius=30,
-            blur=22,
-            min_opacity=0.35,
-            max_zoom=15,
-            gradient=gradients.get(layer),
-        ).add_to(fishing_map)
+        if pts:
+            HeatMap(
+                pts,
+                name=f"{layer} Heat Map",
+                radius=32,
+                blur=24,
+                min_opacity=0.4,
+                max_zoom=16,
+                gradient=color_maps.get(layer),
+            ).add_to(m)
 
-    if show_condition_points:
-        for idx, pt in enumerate(candidates, start=1):
-            pt_color = "#dc2626" if pt["score"] >= 80 else "#d97706"
-            popup_html = (
+    if show_coords:
+        for idx, pt in enumerate(spots, start=1):
+            c_hex = "#dc2626" if pt["score"] >= 80 else "#d97706"
+            html = (
                 f"<div style='font-family:sans-serif;font-size:13px;'>"
-                f"<strong>#{idx} {pt['zone_type']}</strong><br>"
-                f"Condition Score: {pt['score']}/100 | Dist: {pt['dist_nm']} NM<br>"
+                f"<strong>#{idx} {pt['zone_label']}</strong><br>"
+                f"Score: {pt['score']}/100 | Dist: {pt['dist_nm']} NM<br>"
                 f"Coords: {pt['lat']:.4f}, {pt['lon']:.4f}<br>"
                 f"<span>{pt['note']}</span>"
                 f"</div>"
@@ -414,119 +352,120 @@ def build_map(
             folium.CircleMarker(
                 location=[pt["lat"], pt["lon"]],
                 radius=7,
-                color=pt_color,
+                color=c_hex,
                 weight=2,
                 fill=True,
-                fill_color=pt_color,
-                fill_opacity=0.78,
+                fill_color=c_hex,
+                fill_opacity=0.82,
                 tooltip=f"Score {pt['score']} | {pt['lat']:.4f}, {pt['lon']:.4f}",
-                popup=folium.Popup(popup_html, max_width=270),
-            ).add_to(fishing_map)
+                popup=folium.Popup(html, max_width=270),
+            ).add_to(m)
 
     if show_markers:
-        for idx, spot in enumerate(candidates, start=1):
-            is_good = spot["score"] >= 75
-            marker_color = "#16a34a" if is_good else "#64748b"
-            radius_px = 10 if is_good else 7
-            status_label = "Strong Condition Match" if is_good else "Secondary Option"
-
-            popup_html = (
+        for idx, spot in enumerate(spots, start=1):
+            good = spot["score"] >= 75
+            m_hex = "#16a34a" if good else "#64748b"
+            html = (
                 f"<div style='font-family:sans-serif;font-size:13px;'>"
-                f"<strong>Spot #{idx}: {status_label}</strong><br>"
-                f"Zone: {spot['zone_type']}<br>"
+                f"<strong>Spot #{idx}: {'Strong Match' if good else 'Secondary'}</strong><br>"
+                f"Zone: {spot['zone_label']}<br>"
                 f"Coords: {spot['lat']:.4f}, {spot['lon']:.4f} ({spot['dist_nm']} NM)<br>"
                 f"<span>{spot['note']}</span>"
                 f"</div>"
             )
             folium.CircleMarker(
                 location=[spot["lat"], spot["lon"]],
-                radius=radius_px,
-                color=marker_color,
+                radius=10 if good else 7,
+                color=m_hex,
                 weight=2,
                 fill=True,
-                fill_color=marker_color,
-                fill_opacity=0.88,
-                tooltip=f"{status_label} ({spot['dist_nm']} NM)",
-                popup=folium.Popup(popup_html, max_width=270),
-            ).add_to(fishing_map)
+                fill_color=m_hex,
+                fill_opacity=0.9,
+                tooltip=f"{'Strong Match' if good else 'Secondary'} ({spot['dist_nm']} NM)",
+                popup=folium.Popup(html, max_width=270),
+            ).add_to(m)
 
-    folium.LayerControl(collapsed=False).add_to(fishing_map)
-    return fishing_map
+    folium.LayerControl(collapsed=False).add_to(m)
+    return m
 
 
 def main() -> None:
     st.title("Tactical Fishing Map")
 
-    if "active_lat" not in st.session_state:
-        st.session_state.active_lat = DEFAULT_LAT
-    if "active_lon" not in st.session_state:
-        st.session_state.active_lon = DEFAULT_LON
-    if "gps_applied" not in st.session_state:
-        st.session_state.gps_applied = False
+    if "view_lat" not in st.session_state:
+        st.session_state.view_lat = DEFAULT_LAT
+    if "view_lon" not in st.session_state:
+        st.session_state.view_lon = DEFAULT_LON
+    if "gps_used" not in st.session_state:
+        st.session_state.gps_used = False
 
     with st.sidebar:
         st.header("Area & Condition Controls")
-        follow_map_pan = st.checkbox("Follow Map Pan / Movement", value=True)
-        use_device_gps = st.checkbox("Use Device GPS Location", value=False)
+        use_gps = st.checkbox("Use Device GPS Location", value=False)
 
-        loc_source = "Map / Manual"
-        if use_device_gps:
+        if use_gps:
             geo = get_geolocation()
-            if geo and "coords" in geo and not st.session_state.gps_applied:
-                st.session_state.active_lat = float(geo["coords"]["latitude"])
-                st.session_state.active_lon = float(geo["coords"]["longitude"])
-                st.session_state.gps_applied = True
-                loc_source = "Device GPS"
-            elif geo and "coords" in geo:
-                loc_source = "Device GPS"
+            if geo and "coords" in geo and not st.session_state.gps_used:
+                st.session_state.view_lat = float(geo["coords"]["latitude"])
+                st.session_state.view_lon = float(geo["coords"]["longitude"])
+                st.session_state.gps_used = True
         else:
-            st.session_state.gps_applied = False
+            st.session_state.gps_used = False
 
-        lat = st.number_input(
+        lat_in = st.number_input(
             "Latitude",
-            value=round(float(st.session_state.active_lat), 4),
+            value=round(float(st.session_state.view_lat), 4),
             format="%.4f",
-            step=0.0050,
-            key="lat_input",
+            step=0.0100,
+            key="sb_lat",
         )
-        lon = st.number_input(
+        lon_in = st.number_input(
             "Longitude",
-            value=round(float(st.session_state.active_lon), 4),
+            value=round(float(st.session_state.view_lon), 4),
             format="%.4f",
-            step=0.0050,
-            key="lon_input",
+            step=0.0100,
+            key="sb_lon",
         )
 
-        if abs(lat - st.session_state.active_lat) > 1e-5 or abs(
-            lon - st.session_state.active_lon
-        ) > 1e-5:
-            st.session_state.active_lat = lat
-            st.session_state.active_lon = lon
+        if abs(lat_in - st.session_state.view_lat) > 1e-4 or abs(
+            lon_in - st.session_state.view_lon
+        ) > 1e-4:
+            st.session_state.view_lat = lat_in
+            st.session_state.view_lon = lon_in
 
         radius_nm = st.slider(
             "Scan Radius (NM)",
             min_value=0.5,
-            max_value=15.0,
-            value=3.0,
+            max_value=20.0,
+            value=4.0,
             step=0.5,
         )
 
-        fish_group = st.selectbox(
+        fish_type = st.selectbox(
             "Target Fish Type",
-            options=["Redfish / Inshore", "Trout / Open & Edge", "Flounder / Pass & Cut"],
+            options=[
+                "Redfish / Inshore",
+                "Trout / Pelagic & Reef",
+                "Flounder / Structure & Pass",
+            ],
             index=0,
         )
 
-        selected_heatmaps = st.multiselect(
+        selected_layers = st.multiselect(
             "Heat Map Layers",
             options=[
                 "Redfish / Inshore",
-                "Trout / Open & Edge",
-                "Flounder / Pass & Cut",
+                "Trout / Pelagic & Reef",
+                "Flounder / Structure & Pass",
                 "Bait & Current Zones",
                 "General Fish Activity",
             ],
-            default=["Redfish / Inshore", "Trout / Open & Edge", "Bait & Current Zones"],
+            default=[
+                "Redfish / Inshore",
+                "Trout / Pelagic & Reef",
+                "Bait & Current Zones",
+                "General Fish Activity",
+            ],
         )
 
         water_flow = st.selectbox(
@@ -535,108 +474,101 @@ def main() -> None:
             index=0,
         )
 
-        cond = check_water_and_conditions(
-            st.session_state.active_lat, st.session_state.active_lon
-        )
+        weather = fetch_weather(st.session_state.view_lat, st.session_state.view_lon)
 
         wind_mph = st.slider(
             "Wind Speed (mph)",
             min_value=0.0,
             max_value=35.0,
-            value=min(35.0, max(0.0, round(cond["windspeed"], 1))),
+            value=min(35.0, max(0.0, round(weather["windspeed"], 1))),
             step=0.5,
         )
         wind_dir = st.slider(
             "Wind Direction (deg)",
             min_value=0.0,
             max_value=360.0,
-            value=min(360.0, max(0.0, round(cond["winddirection"], 0))),
+            value=min(360.0, max(0.0, round(weather["winddirection"], 0))),
             step=5.0,
         )
-        zoom = st.slider("Map Zoom", min_value=8, max_value=15, value=12)
-        show_condition_points = st.checkbox("Show Condition Coordinates", value=True)
-        show_markers = st.checkbox("Show General Spot Markers", value=True)
+        zoom = st.slider("Map Zoom", min_value=7, max_value=15, value=11)
+        show_coords = st.checkbox("Show Condition Fish Coordinates", value=True)
+        show_markers = st.checkbox("Show Condition Spot Markers", value=True)
 
-    active_lat = st.session_state.active_lat
-    active_lon = st.session_state.active_lon
-    has_water = cond["has_water"]
+    active_lat = float(st.session_state.view_lat)
+    active_lon = float(st.session_state.view_lon)
 
-    candidates = generate_area_candidates(
+    has_water, zone_type, water_msg = evaluate_fishable_water(active_lat, active_lon)
+    spots = generate_candidates_for_area(
         center_lat=active_lat,
         center_lon=active_lon,
+        zone_type=zone_type,
         radius_nm=radius_nm,
         wind_mph=wind_mph,
         wind_dir=wind_dir,
         water_flow=water_flow,
     )
-    presence_info = evaluate_presence(
-        fish_group=fish_group,
-        candidates=candidates,
+    presence = evaluate_fish_presence(
+        fish_type=fish_type,
+        has_water=has_water,
+        zone_type=zone_type,
+        spots=spots,
         wind_mph=wind_mph,
         water_flow=water_flow,
-        temp_f=cond["temperature"],
+        temp_f=weather["temperature"],
     )
 
     if not has_water:
-        st.warning(f"**No Fish Heat Map Shown:** {cond['reason']}")
-    elif presence_info["likely"]:
-        st.success(
-            f"**{fish_group} Assessment:** {presence_info['status']} — {presence_info['reason']}"
-        )
+        st.warning(f"**{presence['label']}:** {water_msg} {presence['detail']}")
+    elif presence["present"]:
+        st.success(f"**{fish_type} — {presence['label']}:** {presence['detail']}")
     else:
-        st.info(
-            f"**{fish_group} Assessment:** {presence_info['status']} — {presence_info['reason']}"
-        )
+        st.info(f"**{fish_type} — {presence['label']}:** {presence['detail']}")
 
     st.caption(
-        f"Active Area: {loc_source} ({active_lat:.4f}, {active_lon:.4f}) | "
-        f"Air Temp: {cond['temperature']:.1f}°F | Wind: {wind_mph:.1f} mph @ {wind_dir:.0f}° | Flow: {water_flow}"
+        f"Area: {zone_type} ({active_lat:.4f}, {active_lon:.4f}) | "
+        f"Air Temp: {weather['temperature']:.1f}°F | Wind: {wind_mph:.1f} mph @ {wind_dir:.0f}° | Flow: {water_flow}"
     )
 
-    fishing_map = build_map(
+    fishing_map = create_map(
         center_lat=active_lat,
         center_lon=active_lon,
         zoom=zoom,
         has_water=has_water,
-        selected_heatmaps=selected_heatmaps,
-        candidates=candidates,
+        zone_type=zone_type,
+        selected_layers=selected_layers,
+        spots=spots,
         radius_nm=radius_nm,
         wind_mph=wind_mph,
         wind_dir=wind_dir,
         water_flow=water_flow,
-        presence_info=presence_info,
-        fish_group=fish_group,
+        presence=presence,
+        fish_type=fish_type,
         show_markers=show_markers,
-        show_condition_points=show_condition_points,
-        loc_source=loc_source,
+        show_coords=show_coords,
     )
 
-    map_output = st_folium(
+    map_state = st_folium(
         fishing_map,
+        key="tactical_fishing_map",
         width="100%",
         height=560,
         returned_objects=["center", "last_object_clicked"],
     )
 
-    if follow_map_pan and isinstance(map_output, dict):
-        center_obj = map_output.get("center")
-        if (
-            isinstance(center_obj, dict)
-            and "lat" in center_obj
-            and "lng" in center_obj
-        ):
-            new_lat = float(center_obj["lat"])
-            new_lon = float(center_obj["lng"])
-            if calculate_nautical_miles(active_lat, active_lon, new_lat, new_lon) >= 0.05:
-                st.session_state.active_lat = new_lat
-                st.session_state.active_lon = new_lon
-                st.rerun()
+    if isinstance(map_state, dict):
+        c = map_state.get("center")
+        if isinstance(c, dict) and "lat" in c and "lng" in c:
+            moved_lat = float(c["lat"])
+            moved_lon = float(c["lng"])
+            if calculate_nautical_miles(active_lat, active_lon, moved_lat, moved_lon) >= 0.25:
+                st.session_state.view_lat = moved_lat
+                st.session_state.view_lon = moved_lon
 
-    if has_water and show_condition_points and candidates:
+    if has_water and show_coords and spots:
         with st.expander("Condition-Driven Fish Coordinates (Lat / Lon)"):
-            for idx, pt in enumerate(candidates, start=1):
+            for idx, pt in enumerate(spots, start=1):
                 st.write(
-                    f"**#{idx} — {pt['zone_type']}** | Score: **{pt['score']}/100** | "
+                    f"**#{idx} — {pt['zone_label']}** | Score: **{pt['score']}/100** | "
                     f"Coords: `{pt['lat']:.4f}, {pt['lon']:.4f}` ({pt['dist_nm']} NM) — {pt['note']}"
                 )
 
