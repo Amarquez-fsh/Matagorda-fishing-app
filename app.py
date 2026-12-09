@@ -12,10 +12,9 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-DEFAULT_LAT = 27.8339  # Port Aransas, TX
+DEFAULT_LAT = 27.8339
 DEFAULT_LON = -97.0611
 
-# Known inland/non-fishable reference points to block overlays over dry land/cities
 LUBBOCK_LAT = 33.5779
 LUBBOCK_LON = -101.8552
 LUBBOCK_EXCLUSION_NM = 35.0
@@ -56,7 +55,6 @@ def offset_coords_nm(
 
 @st.cache_data(ttl=1800)
 def check_water_and_conditions(lat: float, lon: float) -> dict:
-    """Fetches weather and checks Open-Meteo marine/elevation context to see if fishable water exists."""
     result = {
         "temperature": 72.0,
         "windspeed": 10.0,
@@ -83,7 +81,6 @@ def check_water_and_conditions(lat: float, lon: float) -> dict:
     except Exception:
         pass
 
-    # Block Lubbock high-plains exclusion zone explicitly
     dist_lubbock = calculate_nautical_miles(lat, lon, LUBBOCK_LAT, LUBBOCK_LON)
     if dist_lubbock <= LUBBOCK_EXCLUSION_NM:
         result["has_water"] = False
@@ -93,7 +90,6 @@ def check_water_and_conditions(lat: float, lon: float) -> dict:
         )
         return result
 
-    # Check Open-Meteo Marine API for coastal/marine/bay presence around (lat, lon)
     try:
         marine_url = (
             f"https://marine-api.open-meteo.com/v1/marine"
@@ -113,7 +109,6 @@ def check_water_and_conditions(lat: float, lon: float) -> dict:
     except Exception:
         pass
 
-    # Fallback check for Gulf Coast / Texas coastal band (lat 25.0 to 30.5, lon -98.0 to -93.5)
     if 25.0 <= lat <= 30.5 and -98.0 <= lon <= -93.5:
         result["has_water"] = True
         result["reason"] = (
@@ -364,15 +359,17 @@ def build_map(
 
     folium.Marker(
         location=[center_lat, center_lon],
-        tooltip=f"Active Location ({loc_source})",
+        tooltip=f"Active Area Center ({loc_source})",
         popup=folium.Popup(
-            f"<b>Active Location ({loc_source})</b><br>"
+            f"<b>Active Area Center ({loc_source})</b><br>"
             f"Coords: {center_lat:.4f}, {center_lon:.4f}<br>"
             f"Wind: {wind_mph:.1f} mph @ {wind_dir:.0f}°",
             max_width=250,
         ),
         icon=folium.Icon(
-            color="gray" if not has_water else ("blue" if presence_info["likely"] else "orange"),
+            color="gray"
+            if not has_water
+            else ("blue" if presence_info["likely"] else "orange"),
             icon="crosshairs",
             prefix="fa",
         ),
@@ -460,33 +457,51 @@ def build_map(
 def main() -> None:
     st.title("Tactical Fishing Map")
 
+    if "active_lat" not in st.session_state:
+        st.session_state.active_lat = DEFAULT_LAT
+    if "active_lon" not in st.session_state:
+        st.session_state.active_lon = DEFAULT_LON
+    if "gps_applied" not in st.session_state:
+        st.session_state.gps_applied = False
+
     with st.sidebar:
         st.header("Area & Condition Controls")
-        use_device_gps = st.checkbox("Use Device GPS Location", value=True)
+        follow_map_pan = st.checkbox("Follow Map Pan / Movement", value=True)
+        use_device_gps = st.checkbox("Use Device GPS Location", value=False)
 
-        gps_lat = None
-        gps_lon = None
-        loc_source = "Manual / Default"
-
+        loc_source = "Map / Manual"
         if use_device_gps:
             geo = get_geolocation()
-            if geo and "coords" in geo:
-                gps_lat = float(geo["coords"]["latitude"])
-                gps_lon = float(geo["coords"]["longitude"])
+            if geo and "coords" in geo and not st.session_state.gps_applied:
+                st.session_state.active_lat = float(geo["coords"]["latitude"])
+                st.session_state.active_lon = float(geo["coords"]["longitude"])
+                st.session_state.gps_applied = True
                 loc_source = "Device GPS"
+            elif geo and "coords" in geo:
+                loc_source = "Device GPS"
+        else:
+            st.session_state.gps_applied = False
 
         lat = st.number_input(
             "Latitude",
-            value=gps_lat if gps_lat is not None else DEFAULT_LAT,
+            value=round(float(st.session_state.active_lat), 4),
             format="%.4f",
             step=0.0050,
+            key="lat_input",
         )
         lon = st.number_input(
             "Longitude",
-            value=gps_lon if gps_lon is not None else DEFAULT_LON,
+            value=round(float(st.session_state.active_lon), 4),
             format="%.4f",
             step=0.0050,
+            key="lon_input",
         )
+
+        if abs(lat - st.session_state.active_lat) > 1e-5 or abs(
+            lon - st.session_state.active_lon
+        ) > 1e-5:
+            st.session_state.active_lat = lat
+            st.session_state.active_lon = lon
 
         radius_nm = st.slider(
             "Scan Radius (NM)",
@@ -520,7 +535,9 @@ def main() -> None:
             index=0,
         )
 
-        cond = check_water_and_conditions(lat, lon)
+        cond = check_water_and_conditions(
+            st.session_state.active_lat, st.session_state.active_lon
+        )
 
         wind_mph = st.slider(
             "Wind Speed (mph)",
@@ -540,10 +557,13 @@ def main() -> None:
         show_condition_points = st.checkbox("Show Condition Coordinates", value=True)
         show_markers = st.checkbox("Show General Spot Markers", value=True)
 
+    active_lat = st.session_state.active_lat
+    active_lon = st.session_state.active_lon
     has_water = cond["has_water"]
+
     candidates = generate_area_candidates(
-        center_lat=lat,
-        center_lon=lon,
+        center_lat=active_lat,
+        center_lon=active_lon,
         radius_nm=radius_nm,
         wind_mph=wind_mph,
         wind_dir=wind_dir,
@@ -569,13 +589,13 @@ def main() -> None:
         )
 
     st.caption(
-        f"Active Area: {loc_source} ({lat:.4f}, {lon:.4f}) | "
+        f"Active Area: {loc_source} ({active_lat:.4f}, {active_lon:.4f}) | "
         f"Air Temp: {cond['temperature']:.1f}°F | Wind: {wind_mph:.1f} mph @ {wind_dir:.0f}° | Flow: {water_flow}"
     )
 
     fishing_map = build_map(
-        center_lat=lat,
-        center_lon=lon,
+        center_lat=active_lat,
+        center_lon=active_lon,
         zoom=zoom,
         has_water=has_water,
         selected_heatmaps=selected_heatmaps,
@@ -591,7 +611,26 @@ def main() -> None:
         loc_source=loc_source,
     )
 
-    st_folium(fishing_map, width="100%", height=560, returned_objects=[])
+    map_output = st_folium(
+        fishing_map,
+        width="100%",
+        height=560,
+        returned_objects=["center", "last_object_clicked"],
+    )
+
+    if follow_map_pan and isinstance(map_output, dict):
+        center_obj = map_output.get("center")
+        if (
+            isinstance(center_obj, dict)
+            and "lat" in center_obj
+            and "lng" in center_obj
+        ):
+            new_lat = float(center_obj["lat"])
+            new_lon = float(center_obj["lng"])
+            if calculate_nautical_miles(active_lat, active_lon, new_lat, new_lon) >= 0.05:
+                st.session_state.active_lat = new_lat
+                st.session_state.active_lon = new_lon
+                st.rerun()
 
     if has_water and show_condition_points and candidates:
         with st.expander("Condition-Driven Fish Coordinates (Lat / Lon)"):
