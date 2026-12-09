@@ -485,4 +485,255 @@ def _evaluate_species_intelligence(
     structure_focus = f"{profile.structures[0]} -> {profile.structures[1]}"
 
     gust_txt = f" (gusts {wind_gusts:.1f} mph)" if wind_gusts is not None else ""
-    press_txt = f"{pressure_hpa:.0f} hPa" if pressure_hpa is not None else "Unavailable
+    press_txt = f"{pressure_hpa:.0f} hPa" if pressure_hpa is not None else "Unavailable"
+
+    return {
+        "species": profile.common_name,
+        "scientific_name": profile.scientific_name,
+        "category": profile.category,
+        "period": period_label,
+        "spot_lat": spot_lat,
+        "spot_lon": spot_lon,
+        "heading_deg": round(heading_deg),
+        "heading_cardinal": _cardinal(heading_deg),
+        "depth_ft": depth_ft,
+        "structure_focus": structure_focus,
+        "habitat_suitability": habitat_suitability,
+        "feeding_activity": feeding_activity,
+        "forage_str": ", ".join(profile.forage[:3]),
+        "tackle": tackle,
+        "why_text": (
+            f"[{period_label} | {zone_type}] Target heading {round(heading_deg)}° ({_cardinal(heading_deg)}) "
+            f"near `{spot_lat:.4f}, {spot_lon:.4f}` around {depth_ft} ft along {structure_focus}. "
+            f"Wind is {wind_mph:.1f} mph{gust_txt} from {round(wind_dir)}° ({_cardinal(wind_dir)}), "
+            f"air temp {air_temp_f:.1f}°F, pressure {press_txt}, and {tide_state.lower()} tide."
+        ),
+    }
+
+
+def main() -> None:
+    st.title("Saltwater & Freshwater Fishing Intelligence")
+
+    if "anchor_lat" not in st.session_state:
+        st.session_state.anchor_lat = DEFAULT_LAT
+    if "anchor_lon" not in st.session_state:
+        st.session_state.anchor_lon = DEFAULT_LON
+    if "gps_applied" not in st.session_state:
+        st.session_state.gps_applied = False
+
+    with st.sidebar:
+        st.header("1. Location & Mode")
+        water_mode = st.radio(
+            "Fishing Mode",
+            options=["Saltwater Priority", "Freshwater Mode"],
+            index=0,
+        )
+        use_gps = st.checkbox("Use Device GPS Location", value=False)
+        if use_gps:
+            geo = get_geolocation()
+            if geo and "coords" in geo and not st.session_state.gps_applied:
+                st.session_state.anchor_lat = float(geo["coords"]["latitude"])
+                st.session_state.anchor_lon = float(geo["coords"]["longitude"])
+                st.session_state.gps_applied = True
+        else:
+            st.session_state.gps_applied = False
+
+        with st.form("location_form"):
+            in_lat = st.number_input(
+                "Latitude", value=float(st.session_state.anchor_lat), format="%.4f", step=0.0100
+            )
+            in_lon = st.number_input(
+                "Longitude", value=float(st.session_state.anchor_lon), format="%.4f", step=0.0100
+            )
+            if st.form_submit_button("Apply Coordinates"):
+                st.session_state.anchor_lat = float(in_lat)
+                st.session_state.anchor_lon = float(in_lon)
+
+        st.header("2. Multi-Species Selection")
+        available_species = [
+            name
+            for name, prof in SPECIES_DB.items()
+            if (water_mode == "Freshwater Mode" and prof.category == "Freshwater")
+            or (water_mode == "Saltwater Priority" and prof.category != "Freshwater")
+        ]
+        default_selection = (
+            ["Spotted Seatrout", "Redfish / Red Drum"]
+            if water_mode == "Saltwater Priority"
+            else ["Largemouth Bass"]
+        )
+        selected_species = st.multiselect(
+            "Select One or More Fish Types",
+            options=available_species,
+            default=[s for s in default_selection if s in available_species],
+        )
+        if not selected_species:
+            selected_species = [available_species[0]]
+
+        env = _fetch_weather_and_marine(
+            st.session_state.anchor_lat, st.session_state.anchor_lon
+        )
+
+        st.header("3. Weather, Ocean, Tide & Light")
+        wind_mph = st.slider(
+            "Wind Speed (mph)",
+            min_value=0.0,
+            max_value=35.0,
+            value=min(35.0, max(0.0, round(float(env["wind_speed_mph"]), 1))),
+            step=0.5,
+        )
+        wind_dir = st.slider(
+            "Wind Direction From (deg)",
+            min_value=0.0,
+            max_value=360.0,
+            value=min(360.0, max(0.0, round(float(env["wind_dir_deg"]), 0))),
+            step=5.0,
+        )
+        tide_state = st.selectbox(
+            "Tide / Flow Stage",
+            options=["Incoming", "Outgoing", "Slack"],
+            index=0,
+        )
+        clarity_level = st.selectbox(
+            "Water Clarity / Chop",
+            options=["Clear / Moderate", "Stained / Choppy"],
+            index=1 if wind_mph >= 14.0 else 0,
+        )
+        forecast_horizon = st.selectbox(
+            "Forecast Window",
+            options=["Current", "3-Hour", "6-Hour", "12-Hour", "Daily"],
+            index=0,
+        )
+        radius_nm = st.slider(
+            "Scan Radius (NM)", min_value=0.5, max_value=20.0, value=4.0, step=0.5
+        )
+        zoom = st.slider("Map Zoom", min_value=7, max_value=15, value=11)
+
+        with st.expander("Sensor & Marine Data Quality"):
+            st.caption(f"Air Temp (live): {env['air_temp_f']:.1f} °F")
+            st.caption(f"Wind Gusts (live): {_fmt_or_unavail(env['wind_gusts_mph'], 'mph')}")
+            st.caption(f"Barometric Pressure (live): {_fmt_or_unavail(env['pressure_hpa'], 'hPa', '.0f')}")
+            st.caption(f"Cloud Cover (live): {_fmt_or_unavail(env['cloud_cover_pct'], '%', '.0f')}")
+            st.caption(f"Wave Height (live marine): {_fmt_or_unavail(env['wave_height_m'], 'm')}")
+            st.caption(f"Ocean Current (live marine): {_fmt_or_unavail(env['ocean_current_kts'], 'kts', '.2f')}")
+            st.caption("Water Temp / Salinity / DO / Bathymetry: Unavailable (no live sensor)")
+
+    c_lat = float(st.session_state.anchor_lat)
+    c_lon = float(st.session_state.anchor_lon)
+    has_water, zone_type, zone_msg = _check_zone_fishability(
+        c_lat, c_lon, water_mode, env["wave_height_m"]
+    )
+
+    if not has_water:
+        st.warning(f"**Heat Maps & Fish Spots Hidden:** {zone_msg}")
+    else:
+        st.success(f"**{zone_type} ({forecast_horizon}):** {zone_msg}")
+
+    m = folium.Map(
+        location=[c_lat, c_lon],
+        zoom_start=zoom,
+        tiles="OpenStreetMap",
+        control_scale=True,
+    )
+    folium.Marker(
+        location=[c_lat, c_lon],
+        tooltip=f"Active Area ({c_lat:.4f}, {c_lon:.4f})",
+        icon=folium.Icon(
+            color="blue" if has_water else "gray", icon="crosshairs", prefix="fa"
+        ),
+    ).add_to(m)
+
+    species_reports: list[dict[str, Any]] = []
+    if has_water:
+        palette = [
+            {0.2: "blue", 0.5: "lime", 0.8: "orange", 1.0: "red"},
+            {0.2: "cyan", 0.5: "teal", 0.8: "yellow", 1.0: "magenta"},
+            {0.2: "lightblue", 0.5: "green", 0.8: "gold", 1.0: "darkred"},
+        ]
+        for idx, sp_name in enumerate(selected_species):
+            prof = SPECIES_DB[sp_name]
+            rep = _evaluate_species_intelligence(
+                profile=prof,
+                lat=c_lat,
+                lon=c_lon,
+                radius_nm=radius_nm,
+                zone_type=zone_type,
+                air_temp_f=float(env["air_temp_f"]),
+                wind_mph=wind_mph,
+                wind_gusts=env["wind_gusts_mph"],
+                wind_dir=wind_dir,
+                cloud_cover=env["cloud_cover_pct"],
+                precip_in=env["precip_in"],
+                pressure_hpa=env["pressure_hpa"],
+                tide_state=tide_state,
+                clarity_level=clarity_level,
+                period_label=forecast_horizon,
+            )
+            species_reports.append(rep)
+
+            heat_pts = _build_species_heat_points(
+                profile=prof,
+                center_lat=c_lat,
+                center_lon=c_lon,
+                radius_nm=radius_nm,
+                wind_mph=wind_mph,
+                wind_dir=wind_dir,
+                tide_state=tide_state,
+                clarity_level=clarity_level,
+            )
+            HeatMap(
+                heat_pts,
+                name=f"{sp_name} Heat Map",
+                radius=32,
+                blur=24,
+                min_opacity=0.38,
+                max_zoom=16,
+                gradient=palette[idx % len(palette)],
+            ).add_to(m)
+
+            folium.CircleMarker(
+                location=[rep["spot_lat"], rep["spot_lon"]],
+                radius=9,
+                color="#16a34a" if rep["feeding_activity"] >= 75 else "#d97706",
+                fill=True,
+                fill_color="#16a34a" if rep["feeding_activity"] >= 75 else "#d97706",
+                fill_opacity=0.88,
+                tooltip=f"{sp_name} | Activity {rep['feeding_activity']}%",
+                popup=folium.Popup(
+                    f"<b>{sp_name}</b><br>"
+                    f"Suitability: {rep['habitat_suitability']}% | Activity: {rep['feeding_activity']}%<br>"
+                    f"Depth: ~{rep['depth_ft']} ft | Structure: {rep['structure_focus']}<br>"
+                    f"Coords: {rep['spot_lat']:.4f}, {rep['spot_lon']:.4f}",
+                    max_width=260,
+                ),
+            ).add_to(m)
+
+        folium.LayerControl(collapsed=False).add_to(m)
+
+    st_folium(
+        m,
+        key="fishing_intelligence_map",
+        width="100%",
+        height=540,
+        returned_objects=[],
+    )
+
+    if has_water and species_reports:
+        with st.expander("Multi-Species Intelligence, Forage & Tackle Breakdown", expanded=True):
+            for rep in species_reports:
+                st.markdown(f"### {rep['species']} (*{rep['scientific_name']}*) — {rep['category']}")
+                st.write(
+                    f"**Habitat Suitability:** {rep['habitat_suitability']}% | "
+                    f"**Feeding Activity:** {rep['feeding_activity']}% | "
+                    f"**Target Depth:** ~{rep['depth_ft']} ft | "
+                    f"**Structure:** {rep['structure_focus']}"
+                )
+                st.write(
+                    f"**Forage:** {rep['forage_str']} | "
+                    f"**Lure / Bait:** {rep['tackle']['bait_lure']} "
+                    f"({rep['tackle']['color']}, {rep['tackle']['size_weight']}) — {rep['tackle']['presentation']}"
+                )
+                st.caption(rep["why_text"])
+
+
+if __name__ == "__main__":
+    main()
