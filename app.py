@@ -20,6 +20,7 @@ SPOT_CANDIDATES = [
         "lon": -95.9840,
         "habitat": "leeward_flat",
         "wind_range": (12.0, 35.0),
+        "tides": ["Incoming", "Outgoing", "Slack"],
         "note": "Protected flat/grass edge; holds calmer water when wind picks up.",
     },
     {
@@ -27,6 +28,7 @@ SPOT_CANDIDATES = [
         "lon": -95.9410,
         "habitat": "deep_edge",
         "wind_range": (0.0, 18.0),
+        "tides": ["Incoming", "Outgoing", "Slack"],
         "note": "Deeper channel transition; best when wind is light-to-moderate.",
     },
     {
@@ -34,6 +36,7 @@ SPOT_CANDIDATES = [
         "lon": -95.9650,
         "habitat": "current_cut",
         "wind_range": (0.0, 24.0),
+        "tides": ["Incoming", "Outgoing"],
         "note": "Moving-water cut/pass; concentrates bait and predator fish.",
     },
     {
@@ -41,6 +44,7 @@ SPOT_CANDIDATES = [
         "lon": -95.9560,
         "habitat": "shell_drift",
         "wind_range": (4.0, 20.0),
+        "tides": ["Incoming", "Outgoing"],
         "note": "Shell/drift zone; productive across moderate wind speeds.",
     },
     {
@@ -48,7 +52,24 @@ SPOT_CANDIDATES = [
         "lon": -95.9780,
         "habitat": "back_bay_flat",
         "wind_range": (8.0, 28.0),
+        "tides": ["Incoming", "Slack"],
         "note": "Sheltered bay margin; good option when open-bay chop builds.",
+    },
+    {
+        "lat": 28.6450,
+        "lon": -95.9320,
+        "habitat": "open_shell_reef",
+        "wind_range": (0.0, 15.0),
+        "tides": ["Incoming", "Outgoing", "Slack"],
+        "note": "Exposed shell/reef structure; strong in light wind and clean water.",
+    },
+    {
+        "lat": 28.6240,
+        "lon": -95.9520,
+        "habitat": "marsh_drain",
+        "wind_range": (0.0, 22.0),
+        "tides": ["Outgoing"],
+        "note": "Draining marsh/bayou mouth; pushes bait out on falling tides.",
     },
 ]
 
@@ -91,179 +112,61 @@ def fetch_current_conditions(lat: float, lon: float) -> dict:
         return default_data
 
 
-def build_species_heatmap(species: str, lat: float, lon: float, wind_mph: float) -> list[list[float]]:
+def build_species_heatmap(
+    species: str,
+    lat: float,
+    lon: float,
+    wind_mph: float,
+    tide_state: str,
+) -> list[list[float]]:
     d_lat = lat - HARBOR_LAT
     d_lon = lon - HARBOR_LON
     wind_boost = 1.25 if wind_mph >= 15.0 else 1.0
+    tide_boost = 1.15 if tide_state != "Slack" else 0.9
 
     if species == "Redfish":
         raw_points = [
             (28.680, -95.985, 0.95 * wind_boost),
             (28.672, -95.974, 0.80 * wind_boost),
             (28.636, -95.979, 0.75 * wind_boost),
-            (28.617, -95.964, 0.65),
+            (28.624, -95.952, 0.85 * tide_boost),
+            (28.617, -95.964, 0.70 * tide_boost),
+            (28.669, -95.961, 0.65),
         ]
     elif species == "Speckled Trout":
         raw_points = [
-            (28.655, -95.942, 0.95),
+            (28.655, -95.942, 0.95 * tide_boost),
             (28.664, -95.955, 0.85),
-            (28.642, -95.950, 0.70),
-            (28.622, -95.958, 0.60),
+            (28.645, -95.932, 0.80),
+            (28.642, -95.950, 0.72),
+            (28.622, -95.958, 0.65 * tide_boost),
+            (28.659, -95.948, 0.60),
         ]
-    else:
+    elif species == "Flounder":
         raw_points = [
-            (28.616, -95.966, 0.95),
+            (28.616, -95.966, 0.95 * tide_boost),
+            (28.624, -95.952, 0.85 * tide_boost),
             (28.649, -95.945, 0.75),
             (28.668, -95.968, 0.65),
             (28.630, -95.972, 0.60),
         ]
+    elif species == "Bait & Current Zones":
+        raw_points = [
+            (28.616, -95.965, 0.95 * tide_boost),
+            (28.624, -95.952, 0.90 * tide_boost),
+            (28.654, -95.941, 0.80 * tide_boost),
+            (28.664, -95.956, 0.75),
+            (28.645, -95.932, 0.70),
+        ]
+    else:
+        raw_points = [
+            (28.678, -95.984, 0.92 * wind_boost),
+            (28.635, -95.978, 0.85 * wind_boost),
+            (28.664, -95.956, 0.78),
+            (28.654, -95.941, 0.72),
+            (28.616, -95.965, 0.80 * tide_boost),
+        ]
 
-    return [[p_lat + d_lat, p_lon + d_lon, min(1.0, p_weight)] for p_lat, p_lon, p_weight in raw_points]
-
-
-def evaluate_spot_for_conditions(
-    spot: dict,
-    center_lat: float,
-    center_lon: float,
-    wind_mph: float,
-    tide_state: str,
-) -> tuple[bool, str, float]:
-    dist_nm = calculate_nautical_miles(center_lat, center_lon, spot["lat"], spot["lon"])
-    min_w, max_w = spot["wind_range"]
-    habitat = spot["habitat"]
-
-    if wind_mph >= 16.0 and habitat in ("leeward_flat", "back_bay_flat"):
-        return True, f"High wind ({wind_mph:.1f} mph): sheltered water. {spot['note']}", dist_nm
-
-    if tide_state in ("Incoming", "Outgoing") and habitat == "current_cut":
-        return True, f"{tide_state} tide: active water flow. {spot['note']}", dist_nm
-
-    if min_w <= wind_mph <= max_w:
-        return True, f"Fits wind ({wind_mph:.1f} mph). {spot['note']}", dist_nm
-
-    return False, f"Secondary for {wind_mph:.1f} mph / {tide_state} tide. {spot['note']}", dist_nm
-
-
-def build_map(
-    lat: float,
-    lon: float,
-    zoom: int,
-    species: str,
-    wind_mph: float,
-    tide_state: str,
-    show_heatmap: bool,
-    show_markers: bool,
-) -> folium.Map:
-    fishing_map = folium.Map(
-        location=[lat, lon],
-        zoom_start=zoom,
-        tiles="OpenStreetMap",
-        control_scale=True,
-    )
-
-    folium.Marker(
-        location=[lat, lon],
-        tooltip="Current Fishing Location",
-        popup=folium.Popup(
-            f"<b>Current Location</b><br>Lat: {lat:.4f}, Lon: {lon:.4f}<br>Wind: {wind_mph:.1f} mph",
-            max_width=220,
-        ),
-        icon=folium.Icon(color="blue", icon="anchor", prefix="fa"),
-    ).add_to(fishing_map)
-
-    if show_heatmap:
-        heat_data = build_species_heatmap(species, lat, lon, wind_mph)
-        HeatMap(
-            heat_data,
-            name=f"{species} Heat Map",
-            radius=30,
-            blur=22,
-            min_opacity=0.35,
-            max_zoom=14,
-        ).add_to(fishing_map)
-
-    if show_markers:
-        for spot in SPOT_CANDIDATES:
-            is_good, reason, dist_nm = evaluate_spot_for_conditions(
-                spot, lat, lon, wind_mph, tide_state
-            )
-            marker_color = "#16a34a" if is_good else "#64748b"
-            radius_px = 10 if is_good else 7
-            status_label = "Strong Condition Match" if is_good else "Condition Secondary"
-
-            popup_html = (
-                f"<div style='font-family:sans-serif;font-size:13px;'>"
-                f"<strong>{status_label}</strong><br>"
-                f"Distance: {dist_nm} NM<br>"
-                f"<span>{reason}</span>"
-                f"</div>"
-            )
-            folium.CircleMarker(
-                location=[spot["lat"], spot["lon"]],
-                radius=radius_px,
-                color=marker_color,
-                weight=2,
-                fill=True,
-                fill_color=marker_color,
-                fill_opacity=0.85,
-                tooltip=f"{status_label} ({dist_nm} NM)",
-                popup=folium.Popup(popup_html, max_width=260),
-            ).add_to(fishing_map)
-
-    folium.LayerControl(collapsed=False).add_to(fishing_map)
-    return fishing_map
-
-
-def main() -> None:
-    st.title("Matagorda Bay Tactical Fishing Map")
-
-    with st.sidebar:
-        st.header("Map & Condition Controls")
-        lat = st.number_input("Latitude", value=HARBOR_LAT, format="%.4f", step=0.0050)
-        lon = st.number_input("Longitude", value=HARBOR_LON, format="%.4f", step=0.0050)
-        species = st.selectbox(
-            "Fish Heat Map",
-            options=["Redfish", "Speckled Trout", "Flounder"],
-            index=0,
-        )
-        tide_state = st.selectbox(
-            "Tide Movement",
-            options=["Incoming", "Outgoing", "Slack"],
-            index=0,
-        )
-
-        fetched = fetch_current_conditions(lat, lon)
-
-        wind_mph = st.slider(
-            "Wind Speed (mph)",
-            min_value=0.0,
-            max_value=35.0,
-            value=min(35.0, max(0.0, round(fetched["windspeed"], 1))),
-            step=0.5,
-        )
-        zoom = st.slider("Map Zoom", min_value=9, max_value=14, value=11)
-        show_heatmap = st.checkbox("Show Heat Map", value=True)
-        show_markers = st.checkbox("Show Condition Markers", value=True)
-
-    st.caption(
-        f"Air Temp: {fetched['temperature']:.1f}°F | "
-        f"Wind Dir: {fetched['winddirection']:.0f}° | "
-        f"Green markers = suited to current wind & tide; Gray markers = secondary."
-    )
-
-    fishing_map = build_map(
-        lat=lat,
-        lon=lon,
-        zoom=zoom,
-        species=species,
-        wind_mph=wind_mph,
-        tide_state=tide_state,
-        show_heatmap=show_heatmap,
-        show_markers=show_markers,
-    )
-
-    st_folium(fishing_map, width="100%", height=560, returned_objects=[])
-
-
-if __name__ == "__main__":
-    main()
+    return [
+        [p_lat + d_lat, p_lon + d_lon, min(1.0, round(p_weight, 3))]
+        for p_lat, p_lon
