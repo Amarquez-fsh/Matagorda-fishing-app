@@ -5,18 +5,15 @@ import requests
 import streamlit as st
 from streamlit_folium import st_folium
 
-# Page Configuration
 st.set_page_config(
     page_title="Matagorda Bay Tactical Fishing Map",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="expanded",
 )
 
-# Launch Site / Default Fishing Area Coordinates (Matagorda Harbor)
 HARBOR_LAT = 28.6943
 HARBOR_LON = -95.9681
 
-# Candidate fishing areas around Matagorda Bay (no text spot list rendered—shown on map)
 SPOT_CANDIDATES = [
     {
         "lat": 28.6780,
@@ -57,7 +54,6 @@ SPOT_CANDIDATES = [
 
 
 def calculate_nautical_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Calculates approximate distance in nautical miles between two coordinates."""
     lat1, lon1, lat2, lon2 = map(math.radians, [lat1, lon1, lat2, lon2])
     dlat = lat2 - lat1
     dlon = lon2 - lon1
@@ -71,7 +67,6 @@ def calculate_nautical_miles(lat1: float, lon1: float, lat2: float, lon2: float)
 
 @st.cache_data(ttl=1800)
 def fetch_current_conditions(lat: float, lon: float) -> dict:
-    """Fetches current weather/wind data from Open-Meteo with safe fallbacks."""
     default_data = {
         "temperature": 72.0,
         "windspeed": 10.0,
@@ -97,8 +92,6 @@ def fetch_current_conditions(lat: float, lon: float) -> dict:
 
 
 def build_species_heatmap(species: str, lat: float, lon: float, wind_mph: float) -> list[list[float]]:
-    """Builds [lat, lon, weight] heat map points around the active area for a given fish species."""
-    # Offset cluster coordinates relative to the active map center so it tracks where you fish
     d_lat = lat - HARBOR_LAT
     d_lon = lon - HARBOR_LON
     wind_boost = 1.25 if wind_mph >= 15.0 else 1.0
@@ -117,7 +110,7 @@ def build_species_heatmap(species: str, lat: float, lon: float, wind_mph: float)
             (28.642, -95.950, 0.70),
             (28.622, -95.958, 0.60),
         ]
-    else:  # Flounder
+    else:
         raw_points = [
             (28.616, -95.966, 0.95),
             (28.649, -95.945, 0.75),
@@ -135,7 +128,6 @@ def evaluate_spot_for_conditions(
     wind_mph: float,
     tide_state: str,
 ) -> tuple[bool, str, float]:
-    """Determines if a candidate spot fits current conditions and returns (is_good, reason, nm)."""
     dist_nm = calculate_nautical_miles(center_lat, center_lon, spot["lat"], spot["lon"])
     min_w, max_w = spot["wind_range"]
     habitat = spot["habitat"]
@@ -162,7 +154,6 @@ def build_map(
     show_heatmap: bool,
     show_markers: bool,
 ) -> folium.Map:
-    """Creates the Folium map centered on the user's current fishing area."""
     fishing_map = folium.Map(
         location=[lat, lon],
         zoom_start=zoom,
@@ -170,7 +161,6 @@ def build_map(
         control_scale=True,
     )
 
-    # Active fishing position marker
     folium.Marker(
         location=[lat, lon],
         tooltip="Current Fishing Location",
@@ -227,29 +217,23 @@ def build_map(
 def main() -> None:
     st.title("Matagorda Bay Tactical Fishing Map")
 
-    # Controls for location, species heat map, and fishing conditions
-    col1, col2, col3, col4 = st.columns([1.2, 1.2, 1.0, 1.0])
-    with col1:
+    with st.sidebar:
+        st.header("Map & Condition Controls")
         lat = st.number_input("Latitude", value=HARBOR_LAT, format="%.4f", step=0.0050)
-    with col2:
         lon = st.number_input("Longitude", value=HARBOR_LON, format="%.4f", step=0.0050)
-    with col3:
         species = st.selectbox(
             "Fish Heat Map",
             options=["Redfish", "Speckled Trout", "Flounder"],
             index=0,
         )
-    with col4:
         tide_state = st.selectbox(
             "Tide Movement",
             options=["Incoming", "Outgoing", "Slack"],
             index=0,
         )
 
-    fetched = fetch_current_conditions(lat, lon)
+        fetched = fetch_current_conditions(lat, lon)
 
-    c1, c2, c3, c4 = st.columns([1.2, 1.0, 1.0, 1.0])
-    with c1:
         wind_mph = st.slider(
             "Wind Speed (mph)",
             min_value=0.0,
@@ -257,11 +241,8 @@ def main() -> None:
             value=min(35.0, max(0.0, round(fetched["windspeed"], 1))),
             step=0.5,
         )
-    with c2:
         zoom = st.slider("Map Zoom", min_value=9, max_value=14, value=11)
-    with c3:
         show_heatmap = st.checkbox("Show Heat Map", value=True)
-    with c4:
         show_markers = st.checkbox("Show Condition Markers", value=True)
 
     st.caption(
