@@ -393,3 +393,338 @@ def evaluate_conditions_and_intelligence(
         },
         "unavailable_data": unavailable_fields,
     }
+import math
+import folium
+from folium.plugins import HeatMap
+import requests
+import streamlit as st
+from streamlit_folium import st_folium
+from streamlit_js_eval import get_geolocation
+
+DEFAULT_LAT = 28.6943
+DEFAULT_LON = -95.9681
+
+
+def _calc_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    lat1, lon1, lat2, lon2 = map(math.radians, [lat1, lon1, lat2, lon2])
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    )
+    c = 2 * math.asin(math.sqrt(a))
+    return round(c * 3440.065, 1)
+
+
+def _offset_nm(
+    lat: float, lon: float, dist_nm: float, bearing_deg: float
+) -> tuple[float, float]:
+    lat_r = math.radians(lat)
+    lon_r = math.radians(lon)
+    brng_r = math.radians(bearing_deg)
+    ang = dist_nm / 3440.065
+    n_lat = math.asin(
+        math.sin(lat_r) * math.cos(ang)
+        + math.cos(lat_r) * math.sin(ang) * math.cos(brng_r)
+    )
+    n_lon = lon_r + math.atan2(
+        math.sin(brng_r) * math.sin(ang) * math.cos(lat_r),
+        math.cos(ang) - math.sin(lat_r) * math.sin(n_lat),
+    )
+    return round(math.degrees(n_lat), 5), round(math.degrees(n_lon), 5)
+
+
+@st.cache_data(ttl=1800)
+def _fetch_weather(lat: float, lon: float) -> dict:
+    fallback = {"temperature": 72.0, "windspeed": 10.0, "winddirection": 135.0}
+    try:
+        url = (
+            f"https://api.open-meteo.com/v1/forecast"
+            f"?latitude={lat:.4f}&longitude={lon:.4f}&current_weather=true"
+        )
+        r = requests.get(url, timeout=6)
+        r.raise_for_status()
+        cur = r.json().get("current_weather", {})
+        return {
+            "temperature": float(cur.get("temperature", fallback["temperature"])),
+            "windspeed": float(cur.get("windspeed", fallback["windspeed"])),
+            "winddirection": float(cur.get("winddirection", fallback["winddirection"])),
+        }
+    except Exception:
+        return fallback
+
+
+@st.cache_data(ttl=1800)
+def _check_water_zone(lat: float, lon: float) -> tuple[bool, str, str]:
+    pts = [
+        (lat, lon),
+        _offset_nm(lat, lon, 1.5, 90.0),
+        _offset_nm(lat, lon, 1.5, 135.0),
+        _offset_nm(lat, lon, 1.5, 180.0),
+    ]
+    latest_wave = None
+    for s_lat, s_lon in pts:
+        try:
+            m_url = (
+                f"https://marine-api.open-meteo.com/v1/marine"
+                f"?latitude={s_lat:.4f}&longitude={s_lon:.4f}&current=wave_height"
+            )
+            m_r = requests.get(m_url, timeout=5)
+            if m_r.status_code == 200:
+                wh = m_r.json().get("current", {}).get("wave_height")
+                if wh is not None:
+                    latest_wave = float(wh)
+                    break
+        except Exception:
+            continue
+
+    if latest_wave is not None:
+        zone = (
+            "Offshore / Gulf"
+            if (latest_wave >= 1.2 or lat < 27.65)
+            else "Bay / Coastal"
+        )
+        return (
+            True,
+            zone,
+            f"Fishable {zone.lower()} near ({lat:.4f}, {lon:.4f}) — wave height {latest_wave:.1f} m.",
+        )
+
+    if (25.5 <= lat <= 29.8) and (-97.6 <= lon <= -93.8):
+        dist_houston = _calc_nm(lat, lon, 29.7604, -95.3698)
+        if dist_houston < 25.0 and lat > 29.62:
+            return (
+                False,
+                "Inland / Non-Fishable",
+                f"Inland area near ({lat:.4f}, {lon:.4f}) — heat map hidden over land.",
+            )
+        return True, "Bay / Coastal", f"Coastal/bay zone near ({lat:.4f}, {lon:.4f})."
+
+    return (
+        False,
+        "Inland / Non-Fishable",
+        f"No fishable coastal/marine water at ({lat:.4f}, {lon:.4f}) — heat map hidden.",
+    )
+
+
+def _heat_points(
+    center_lat: float,
+    center_lon: float,
+    radius_nm: float,
+    wind_mph: float,
+    wind_dir: float,
+    tide_state: str,
+) -> list[list[float]]:
+    flow_boost = 1.2 if tide_state != "Slack" else 0.9
+    wind_boost = 1.2 if wind_mph >= 14.0 else 1.0
+    bearings = [
+        (wind_dir + 180.0) % 360.0,
+        (wind_dir + 90.0) % 360.0,
+        (wind_dir + 270.0) % 360.0,
+        wind_dir,
+    ]
+    weights = [
+        min(1.0, 0.95 * wind_boost),
+        min(1.0, 0.88 * flow_boost),
+        min(1.0, 0.84 * flow_boost),
+        0.72,
+    ]
+    out = [[round(center_lat, 5), round(center_lon, 5), 0.65]]
+    for idx, (brng, w) in enumerate(zip(bearings, weights), start=1):
+        p_lat, p_lon = _offset_nm(
+            center_lat, center_lon, max(0.15, radius_nm * (0.22 + 0.15 * idx)), brng
+        )
+        out.append([p_lat, p_lon, round(w, 3)])
+    return out
+
+
+def _spot_points(
+    center_lat: float,
+    center_lon: float,
+    zone_type: str,
+    radius_nm: float,
+    wind_mph: float,
+    wind_dir: float,
+    tide_state: str,
+) -> list[dict]:
+    leeward = (wind_dir + 180.0) % 360.0
+    specs = [
+        (leeward, 0.42, "Leeward / Protected Edge", 90 if wind_mph >= 14 else 72),
+        ((wind_dir + 90.0) % 360.0, 0.50, "Channel / Depth Break", 88 if tide_state != "Slack" else 70),
+        ((wind_dir + 270.0) % 360.0, 0.60, "Pass / Current Funnel", 92 if tide_state != "Slack" else 65),
+        (wind_dir, 0.55, "Windward / Bait Push", 84 if wind_mph >= 10 else 74),
+    ]
+    if zone_type == "Offshore / Gulf":
+        specs = [
+            (135.0, 0.55, "Current / Color Edge", 90),
+            ((wind_dir + 90.0) % 360.0, 0.50, "Structure / Contour Line", 88),
+            (wind_dir, 0.65, "Drift Line", 85),
+            ((wind_dir + 270.0) % 360.0, 0.70, "Deep Drop / Rip", 82),
+        ]
+    rows = []
+    for brng, fac, label, sc in specs:
+        d_nm = round(max(0.2, radius_nm * fac), 2)
+        p_lat, p_lon = _offset_nm(center_lat, center_lon, d_nm, brng)
+        rows.append(
+            {"lat": p_lat, "lon": p_lon, "dist_nm": d_nm, "label": label, "score": sc}
+        )
+    return sorted(rows, key=lambda x: x["score"], reverse=True)
+
+
+def run_fishing_app() -> None:
+    st.set_page_config(
+        page_title="Tactical Fishing Map", layout="wide", initial_sidebar_state="expanded"
+    )
+    st.title("Tactical Fishing Map")
+
+    if "map_lat" not in st.session_state:
+        st.session_state.map_lat = DEFAULT_LAT
+    if "map_lon" not in st.session_state:
+        st.session_state.map_lon = DEFAULT_LON
+    if "gps_done" not in st.session_state:
+        st.session_state.gps_done = False
+
+    species_names = (
+        list(SPECIES_DB.keys())
+        if "SPECIES_DB" in globals() and SPECIES_DB
+        else ["Redfish", "Speckled Trout", "Flounder"]
+    )
+
+    with st.sidebar:
+        st.header("Area & Condition Controls")
+        use_gps = st.checkbox("Use Device GPS Location", value=False)
+        if use_gps:
+            geo = get_geolocation()
+            if geo and "coords" in geo and not st.session_state.gps_done:
+                st.session_state.map_lat = float(geo["coords"]["latitude"])
+                st.session_state.map_lon = float(geo["coords"]["longitude"])
+                st.session_state.gps_done = True
+        else:
+            st.session_state.gps_done = False
+
+        lat_val = st.number_input(
+            "Latitude",
+            value=round(float(st.session_state.map_lat), 4),
+            format="%.4f",
+            step=0.0100,
+        )
+        lon_val = st.number_input(
+            "Longitude",
+            value=round(float(st.session_state.map_lon), 4),
+            format="%.4f",
+            step=0.0100,
+        )
+        if abs(lat_val - st.session_state.map_lat) > 1e-4 or abs(
+            lon_val - st.session_state.map_lon
+        ) > 1e-4:
+            st.session_state.map_lat = lat_val
+            st.session_state.map_lon = lon_val
+
+        species_key = st.selectbox("Target Species", options=species_names, index=0)
+        tide_state = st.selectbox(
+            "Tide State", options=["Incoming", "Outgoing", "Slack"], index=0
+        )
+        radius_nm = st.slider(
+            "Scan Radius (NM)", min_value=0.5, max_value=20.0, value=4.0, step=0.5
+        )
+        zoom = st.slider("Map Zoom", min_value=7, max_value=15, value=11)
+
+        weather = _fetch_weather(st.session_state.map_lat, st.session_state.map_lon)
+        wind_mph = st.slider(
+            "Wind Speed (mph)",
+            min_value=0.0,
+            max_value=35.0,
+            value=min(35.0, max(0.0, round(weather["windspeed"], 1))),
+            step=0.5,
+        )
+        wind_dir = st.slider(
+            "Wind Direction (deg)",
+            min_value=0.0,
+            max_value=360.0,
+            value=min(360.0, max(0.0, round(weather["winddirection"], 0))),
+            step=5.0,
+        )
+
+    c_lat = float(st.session_state.map_lat)
+    c_lon = float(st.session_state.map_lon)
+    has_water, zone_type, zone_msg = _check_water_zone(c_lat, c_lon)
+    spots = _spot_points(
+        c_lat, c_lon, zone_type, radius_nm, wind_mph, wind_dir, tide_state
+    )
+
+    if not has_water:
+        st.warning(f"**No Fish Heat Map Shown:** {zone_msg}")
+    else:
+        st.success(f"**{species_key} — {zone_type}:** {zone_msg}")
+
+    m = folium.Map(
+        location=[c_lat, c_lon], zoom_start=zoom, tiles="OpenStreetMap", control_scale=True
+    )
+    folium.Marker(
+        location=[c_lat, c_lon],
+        tooltip=f"Viewed Area ({c_lat:.4f}, {c_lon:.4f})",
+        icon=folium.Icon(color="blue" if has_water else "gray", icon="crosshairs", prefix="fa"),
+    ).add_to(m)
+
+    if has_water:
+        HeatMap(
+            _heat_points(c_lat, c_lon, radius_nm, wind_mph, wind_dir, tide_state),
+            name="Fish Activity Heat Map",
+            radius=32,
+            blur=24,
+            min_opacity=0.4,
+            max_zoom=16,
+        ).add_to(m)
+        for pt in spots:
+            good = pt["score"] >= 80
+            color = "#16a34a" if good else "#d97706"
+            folium.CircleMarker(
+                location=[pt["lat"], pt["lon"]],
+                radius=9 if good else 7,
+                color=color,
+                fill=True,
+                fill_color=color,
+                fill_opacity=0.85,
+                tooltip=f"{pt['label']} (Score {pt['score']})",
+                popup=folium.Popup(
+                    f"<b>{pt['label']}</b><br>Score: {pt['score']}/100<br>"
+                    f"Coords: {pt['lat']:.4f}, {pt['lon']:.4f} ({pt['dist_nm']} NM)",
+                    max_width=240,
+                ),
+            ).add_to(m)
+        folium.LayerControl(collapsed=False).add_to(m)
+
+    out = st_folium(
+        m,
+        key="fishing_map",
+        width="100%",
+        height=540,
+        returned_objects=["center"],
+    )
+    if isinstance(out, dict) and isinstance(out.get("center"), dict):
+        n_lat = float(out["center"].get("lat", c_lat))
+        n_lon = float(out["center"].get("lng", c_lon))
+        if _calc_nm(c_lat, c_lon, n_lat, n_lon) >= 0.25:
+            st.session_state.map_lat = n_lat
+            st.session_state.map_lon = n_lon
+
+    if has_water and "evaluate_conditions_and_intelligence" in globals():
+        info = evaluate_conditions_and_intelligence(
+            species_key=species_key,
+            lat=c_lat,
+            lon=c_lon,
+            wind_speed_mph=wind_mph,
+            wind_dir_deg=wind_dir,
+            tide_state=tide_state,
+            air_temp_f=weather["temperature"],
+            radius_nm=radius_nm,
+        )
+        with st.expander("Conditions & Tackle Breakdown"):
+            st.write(f"**Heading:** {info['projected_heading_deg']}° ({info['projected_heading_cardinal']}) | **Depth:** {info['holding_depth_ft']} ft")
+            st.write(f"**Structure:** {info['transition_zone']}")
+            st.write(f"**Notes:** {info['explanations']['where_and_heading']} {info['explanations']['forage_and_tackle']}")
+
+
+if __name__ == "__main__":
+    run_fishing_app()
