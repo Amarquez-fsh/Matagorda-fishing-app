@@ -17,8 +17,8 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-DEFAULT_LAT = 28.6943
-DEFAULT_LON = -95.9681
+DEFAULT_LAT = 28.6689
+DEFAULT_LON = -95.9431
 
 
 @dataclass
@@ -287,7 +287,6 @@ def evaluate_conditions_and_intelligence(
 ) -> dict[str, Any]:
     profile = SPECIES_DB.get(species_key, SPECIES_DB["Spotted Seatrout"])
     downwind_deg = _normalize_deg(wind_dir_deg + 180.0)
-    upwind_deg = _normalize_deg(wind_dir_deg)
     tide_lower = tide_state.lower()
 
     if "incoming" in tide_lower:
@@ -430,10 +429,10 @@ def _spot_points(
 def run_fishing_app() -> None:
     st.title("Tactical Fishing Map")
 
-    if "map_lat" not in st.session_state:
-        st.session_state.map_lat = DEFAULT_LAT
-    if "map_lon" not in st.session_state:
-        st.session_state.map_lon = DEFAULT_LON
+    if "anchor_lat" not in st.session_state:
+        st.session_state.anchor_lat = DEFAULT_LAT
+    if "anchor_lon" not in st.session_state:
+        st.session_state.anchor_lon = DEFAULT_LON
     if "gps_done" not in st.session_state:
         st.session_state.gps_done = False
 
@@ -443,29 +442,29 @@ def run_fishing_app() -> None:
         if use_gps:
             geo = get_geolocation()
             if geo and "coords" in geo and not st.session_state.gps_done:
-                st.session_state.map_lat = float(geo["coords"]["latitude"])
-                st.session_state.map_lon = float(geo["coords"]["longitude"])
+                st.session_state.anchor_lat = float(geo["coords"]["latitude"])
+                st.session_state.anchor_lon = float(geo["coords"]["longitude"])
                 st.session_state.gps_done = True
         else:
             st.session_state.gps_done = False
 
-        lat_val = st.number_input(
-            "Latitude",
-            value=round(float(st.session_state.map_lat), 4),
-            format="%.4f",
-            step=0.0100,
-        )
-        lon_val = st.number_input(
-            "Longitude",
-            value=round(float(st.session_state.map_lon), 4),
-            format="%.4f",
-            step=0.0100,
-        )
-        if abs(lat_val - st.session_state.map_lat) > 1e-4 or abs(
-            lon_val - st.session_state.map_lon
-        ) > 1e-4:
-            st.session_state.map_lat = lat_val
-            st.session_state.map_lon = lon_val
+        with st.form("coord_jump_form"):
+            jump_lat = st.number_input(
+                "Latitude",
+                value=float(st.session_state.anchor_lat),
+                format="%.4f",
+                step=0.0100,
+            )
+            jump_lon = st.number_input(
+                "Longitude",
+                value=float(st.session_state.anchor_lon),
+                format="%.4f",
+                step=0.0100,
+            )
+            applied = st.form_submit_button("Jump to Coordinates")
+            if applied:
+                st.session_state.anchor_lat = float(jump_lat)
+                st.session_state.anchor_lon = float(jump_lon)
 
         species_key = st.selectbox(
             "Target Species", options=list(SPECIES_DB.keys()), index=0
@@ -478,7 +477,9 @@ def run_fishing_app() -> None:
         )
         zoom = st.slider("Map Zoom", min_value=7, max_value=15, value=11)
 
-        weather = _fetch_weather(st.session_state.map_lat, st.session_state.map_lon)
+        weather = _fetch_weather(
+            st.session_state.anchor_lat, st.session_state.anchor_lon
+        )
         wind_mph = st.slider(
             "Wind Speed (mph)",
             min_value=0.0,
@@ -494,8 +495,8 @@ def run_fishing_app() -> None:
             step=5.0,
         )
 
-    c_lat = float(st.session_state.map_lat)
-    c_lon = float(st.session_state.map_lon)
+    c_lat = float(st.session_state.anchor_lat)
+    c_lon = float(st.session_state.anchor_lon)
     has_water, zone_type, zone_msg = _check_water_zone(c_lat, c_lon)
     spots = _spot_points(
         c_lat, c_lon, zone_type, radius_nm, wind_mph, wind_dir, tide_state
@@ -504,83 +505,3 @@ def run_fishing_app() -> None:
     if not has_water:
         st.warning(f"**No Fish Heat Map Shown:** {zone_msg}")
     else:
-        st.success(f"**{species_key} — {zone_type}:** {zone_msg}")
-
-    m = folium.Map(
-        location=[c_lat, c_lon], zoom_start=zoom, tiles="OpenStreetMap", control_scale=True
-    )
-    folium.Marker(
-        location=[c_lat, c_lon],
-        tooltip=f"Viewed Area ({c_lat:.4f}, {c_lon:.4f})",
-        icon=folium.Icon(
-            color="blue" if has_water else "gray", icon="crosshairs", prefix="fa"
-        ),
-    ).add_to(m)
-
-    if has_water:
-        HeatMap(
-            _heat_points(c_lat, c_lon, radius_nm, wind_mph, wind_dir, tide_state),
-            name="Fish Activity Heat Map",
-            radius=32,
-            blur=24,
-            min_opacity=0.4,
-            max_zoom=16,
-        ).add_to(m)
-        for pt in spots:
-            good = pt["score"] >= 80
-            color = "#16a34a" if good else "#d97706"
-            folium.CircleMarker(
-                location=[pt["lat"], pt["lon"]],
-                radius=9 if good else 7,
-                color=color,
-                fill=True,
-                fill_color=color,
-                fill_opacity=0.85,
-                tooltip=f"{pt['label']} (Score {pt['score']})",
-                popup=folium.Popup(
-                    f"<b>{pt['label']}</b><br>Score: {pt['score']}/100<br>"
-                    f"Coords: {pt['lat']:.4f}, {pt['lon']:.4f} ({pt['dist_nm']} NM)",
-                    max_width=240,
-                ),
-            ).add_to(m)
-        folium.LayerControl(collapsed=False).add_to(m)
-
-    out = st_folium(
-        m,
-        key="fishing_map",
-        width="100%",
-        height=540,
-        returned_objects=["center"],
-    )
-    if isinstance(out, dict) and isinstance(out.get("center"), dict):
-        n_lat = float(out["center"].get("lat", c_lat))
-        n_lon = float(out["center"].get("lng", c_lon))
-        if _calc_nm(c_lat, c_lon, n_lat, n_lon) >= 0.25:
-            st.session_state.map_lat = n_lat
-            st.session_state.map_lon = n_lon
-
-    if has_water:
-        info = evaluate_conditions_and_intelligence(
-            species_key=species_key,
-            lat=c_lat,
-            lon=c_lon,
-            radius_nm=radius_nm,
-            air_temp_f=weather["temperature"],
-            wind_speed_mph=wind_mph,
-            wind_dir_deg=wind_dir,
-            tide_state=tide_state,
-        )
-        with st.expander("Conditions & Tackle Breakdown"):
-            st.write(
-                f"**Heading:** {info['projected_heading_deg']}° ({info['projected_heading_cardinal']}) | "
-                f"**Depth:** {info['holding_depth_ft']} ft"
-            )
-            st.write(f"**Structure:** {info['transition_zone']}")
-            st.write(
-                f"**Notes:** {info['explanations']['where_and_heading']} "
-                f"{info['explanations']['forage_and_tackle']}"
-            )
-
-
-if __name__ == "__main__":
-    run_fishing_app()
