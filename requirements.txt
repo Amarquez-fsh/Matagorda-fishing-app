@@ -1,7 +1,5 @@
-streamlit
-pandas
-pillow
-requests
-folium
+streamlit>=1.68
 streamlit-folium
 streamlit-js-eval
+folium
+requests

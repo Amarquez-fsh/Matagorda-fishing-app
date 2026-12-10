@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest
+astral        # independent sun/moon reference used by tests/test_astro.py
+pyflakes
