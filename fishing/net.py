@@ -1,30 +1,63 @@
-"""HTTP helpers for external weather, marine, and tide requests."""
-
+"""HTTP layer. Cached fetch helpers that raise on failure so failures are never cached."""
 from __future__ import annotations
 
-import json
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+
+import requests
+import streamlit as st
 
 
-def fetch_json(
+
+
+def fetch_json(url: str, params: tuple[tuple[str, str], ...]) -> dict[str, Any]:
+    r = requests.get(url, params=dict(params), timeout=10)
+    r.raise_for_status()
+    j = r.json()
+    if isinstance(j, dict) and j.get("error"):
+        err = j["error"]
+        msg = err.get("message") if isinstance(err, dict) else j.get("reason", err)
+        raise RuntimeError(str(msg))
+    return j
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_json(url: str, params: tuple[tuple[str, str], ...]) -> dict[str, Any]:
+    """Cached GET. It raises on any failure, and Streamlit never caches an exception,
+    so a failed request is retried on the next run instead of being remembered."""
+    return fetch_json(url, params)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_json_daily(url: str, params: tuple[tuple[str, str], ...]) -> dict[str, Any]:
+    """Same as get_json but cached for a day (station lists change rarely)."""
+    return fetch_json(url, params)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_text(url: str) -> str:
+    r = requests.get(url, timeout=12)
+    r.raise_for_status()
+    return r.text
+
+
+def api_current(
     url: str,
-    params: dict[str, Any] | None = None,
-    timeout: float = 10.0,
-    headers: dict[str, str] | None = None,
-) -> Any:
-    """Fetch and parse JSON from a URL with optional query parameters."""
-    full_url = f"{url}?{urlencode(params)}" if params else url
-    req_headers = {"User-Agent": "MatagordaFishingIntelligence/1.0"}
-    if headers:
-        req_headers.update(headers)
+    lat: float,
+    lon: float,
+    variables: list[str],
+    extra: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    params = {
+        "latitude": f"{lat:.4f}",
+        "longitude": f"{lon:.4f}",
+        "current": ",".join(variables),
+        "timezone": "GMT",
+    }
+    if extra:
+        params.update(extra)
+    return get_json(url, tuple(sorted(params.items())))
 
-    req = Request(full_url, headers=req_headers)
-    try:
-        with urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw)
-    except (HTTPError, URLError, TimeoutError, ValueError) as exc:
-        raise RuntimeError(f"Failed to fetch JSON from {full_url}: {exc}") from exc
+
+def short_err(e: Exception) -> str:
+    msg = str(e).strip().splitlines()[0] if str(e).strip() else ""
+    return f"{type(e).__name__}: {msg}"[:140]
