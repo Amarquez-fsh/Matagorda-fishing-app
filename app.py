@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+import requests
 import streamlit as st
 from streamlit_folium import st_folium
 from streamlit_js_eval import get_geolocation
@@ -220,6 +221,38 @@ def main() -> None:
         force_salt = sb.checkbox("Treat as saltwater anyway", key="force_salt")
 
     sb.subheader("Location")
+    place_query = sb.text_input(
+        "City, harbor, or area",
+        placeholder="e.g. Matagorda, Port Aransas, Galveston",
+        key="place_query",
+    )
+    if sb.button("Find area", key="find_area") and place_query.strip():
+        try:
+            resp = requests.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={
+                    "name": place_query.strip(),
+                    "count": 5,
+                    "language": "en",
+                    "format": "json",
+                },
+                timeout=10,
+            )
+            resp.raise_for_status()
+            results = (resp.json() or {}).get("results") or []
+            if results:
+                best = results[0]
+                st.session_state["lat"] = float(best["latitude"])
+                st.session_state["lon"] = float(best["longitude"])
+                sb.success(
+                    f"Moved to {best.get('name')}"
+                    + (f", {best.get('admin1')}" if best.get("admin1") else "")
+                    + f" ({best['latitude']:.4f}, {best['longitude']:.4f})"
+                )
+            else:
+                sb.warning("No matching city, harbor, or area found.")
+        except Exception as e:
+            sb.warning(f"Area lookup failed: {net.short_err(e)}")
     if sb.checkbox("Use my GPS location", key="use_gps"):
         loc = get_geolocation()
         coords = (loc or {}).get("coords") if isinstance(loc, dict) else None
@@ -231,6 +264,7 @@ def main() -> None:
     lat = sb.number_input("Latitude", -90.0, 90.0, key="lat", format="%.4f", step=0.01)
     lon = sb.number_input("Longitude", -180.0, 180.0, key="lon", format="%.4f", step=0.01)
     radius_nm = sb.slider("Search radius (NM)", 0.5, 25.0, 5.0, 0.5, key="radius")
+    spot_count = sb.slider("Search spots", 15, 25, 20, 1, key="spot_count")
 
     sb.subheader("Water temperature")
     use_wt = sb.checkbox("I know the water temperature", key="use_wt")
@@ -553,6 +587,7 @@ def main() -> None:
         data_completeness=completeness,
         forecast_window="Now (current conditions)",
         context_notes=trend_notes(trends) if trends else [],
+        spot_count=int(spot_count),
         **common,
     )
 
@@ -577,9 +612,9 @@ def main() -> None:
         )
         st_folium(fmap, height=560, use_container_width=True, returned_objects=[])
         st.caption(
-            "Heat map = condition scores on a grid around the search center (wind, tide, "
-            "light, temperature). It does NOT show surveyed structure, depth or fish. "
-            "Orange markers are the top 5 zones. Scores use current conditions only."
+            f"Heat map = condition scores around the search center (wind, tide, "
+            f"light, temperature). It does NOT show surveyed structure, depth or fish. "
+            f"Orange markers are the top {len(summary['ranked'])} zones. Scores use current conditions only."
         )
 
     with right:
@@ -628,7 +663,7 @@ def main() -> None:
         st.caption("Forage is species knowledge, not an observation of bait at this location.")
         st.markdown(f"**Structure types it favors:** {', '.join(summary['structures'])}")
 
-    st.subheader("Top 5 search zones")
+    st.subheader(f"Top {len(summary['ranked'])} search zones")
     st.dataframe(
         [
             {
