@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import math
 from typing import Any
 
+import requests
 import streamlit as st
 from streamlit_folium import st_folium
 from streamlit_js_eval import get_geolocation
@@ -13,11 +16,11 @@ from fishing.astro import moon_phase_name, suggest_light_window, suggest_tide_cy
 from fishing.constants import DEFAULT_LAT, DEFAULT_LON, LIGHT_WINDOWS, MOON_PHASES, TIDE_CYCLES, WEATHER_PROVIDER
 from fishing.forecast import WINDOWS, best_times, hourly_feeding, window_summary
 from fishing.formatting import fmt_duration, fmt_hour, fmt_local, fmt_or_unavail, viewer_tz
-from fishing.geo import cardinal
+from fishing.geo import cardinal, norm_deg, offset_nm
 from fishing.mapview import build_map
 from fishing.models import Reading
 from fishing.noaa import MAX_MEASURED_TEMP_NM, fetch_noaa, fetch_tide_events
-from fishing.scoring import TEMP_SOURCE_LABEL, build_species_heat_points, generate_all_candidate_spots, summarize_species
+from fishing.scoring import TEMP_SOURCE_LABEL, generate_all_candidate_spots, summarize_species
 from fishing.species import SPECIES_DB
 from fishing.weather import compute_trends, fetch_conditions, fetch_hourly, forecast_hours, trend_notes
 from fishing.zones import SALTWATER_ZONES, check_zone
@@ -27,6 +30,41 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+
+def _organic_hash(seed: str) -> float:
+    digest = hashlib.sha256(seed.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") / float(2**64)
+
+
+def _organic_heat_points(
+    *,
+    spots: list[dict[str, Any]],
+    center_lat: float,
+    center_lon: float,
+    radius_nm: float,
+) -> list[list[float]]:
+    pts: list[list[float]] = []
+    for idx, sp in enumerate(spots):
+        base_w = max(0.15, min(1.0, (sp["score"] / 100.0) ** 1.3))
+        pts.append([sp["lat"], sp["lon"], round(base_w, 3)])
+
+        pockets = 2 + int(_organic_hash(f"{idx}:{sp['lat']:.4f}:{sp['lon']:.4f}:p") * 3)
+        for p in range(pockets):
+            ang = _organic_hash(f"{idx}:{p}:ang:{center_lat:.3f}:{center_lon:.3f}") * 360.0
+            dist = max(0.08, radius_nm * (0.03 + 0.14 * _organic_hash(f"{idx}:{p}:dist")))
+            n_lat, n_lon = offset_nm(sp["lat"], sp["lon"], dist, ang)
+            falloff = 0.45 + 0.5 * _organic_hash(f"{idx}:{p}:w")
+            pts.append([n_lat, n_lon, round(max(0.12, min(1.0, base_w * falloff)), 3)])
+
+    for c in range(18):
+        ang = _organic_hash(f"drift:ang:{c}:{center_lat:.3f}:{center_lon:.3f}") * 360.0
+        dist = max(0.15, radius_nm * math.sqrt(_organic_hash(f"drift:dist:{c}")))
+        d_lat, d_lon = offset_nm(center_lat, center_lon, dist, ang)
+        w = round(0.18 + 0.55 * _organic_hash(f"drift:w:{c}"), 3)
+        pts.append([d_lat, d_lon, w])
+
+    return pts
 
 
 def data_quality_rows(
@@ -220,6 +258,38 @@ def main() -> None:
         force_salt = sb.checkbox("Treat as saltwater anyway", key="force_salt")
 
     sb.subheader("Location")
+    place_query = sb.text_input(
+        "City, port, or area",
+        placeholder="e.g. Matagorda, Port Aransas, Galveston",
+        key="place_query",
+    )
+    if sb.button("Set location", key="set_location") and place_query.strip():
+        try:
+            resp = requests.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={
+                    "name": place_query.strip(),
+                    "count": 5,
+                    "language": "en",
+                    "format": "json",
+                },
+                timeout=10,
+            )
+            resp.raise_for_status()
+            results = (resp.json() or {}).get("results") or []
+            if results:
+                best = results[0]
+                st.session_state["lat"] = float(best["latitude"])
+                st.session_state["lon"] = float(best["longitude"])
+                sb.success(
+                    f"Set to {best.get('name')}"
+                    + (f", {best.get('admin1')}" if best.get("admin1") else "")
+                    + f" ({best['latitude']:.4f}, {best['longitude']:.4f})"
+                )
+            else:
+                sb.warning("No matching city, port, or area found.")
+        except Exception as e:
+            sb.warning(f"Location lookup failed: {net.short_err(e)}")
     if sb.checkbox("Use my GPS location", key="use_gps"):
         loc = get_geolocation()
         coords = (loc or {}).get("coords") if isinstance(loc, dict) else None
@@ -543,8 +613,11 @@ def main() -> None:
     spots = generate_all_candidate_spots(
         center_lat=float(lat), center_lon=float(lon), radius_nm=float(radius_nm), **common
     )
-    heat_points = build_species_heat_points(
-        profile=profile, spots=spots, center_lat=float(lat), center_lon=float(lon)
+    heat_points = _organic_heat_points(
+        spots=spots,
+        center_lat=float(lat),
+        center_lon=float(lon),
+        radius_nm=float(radius_nm),
     )
     summary = summarize_species(
         spots=spots,
