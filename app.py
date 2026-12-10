@@ -635,4 +635,56 @@ def main() -> None:
         st.markdown(
             f"- **Lure/bait:** {t['bait_lure']}\n"
             f"- **Color:** {t['color']}\n"
-            f"- **Size/weight:** {t['
+            f"- **Size/weight:** {t['size_weight']}\n"
+            f"- **Presentation:** {t['presentation']}"
+        )
+
+        st.markdown("**Why**")
+        for line in summary["why"]:
+            st.markdown(f"- {line}")
+
+        if summary["notes"]:
+            st.markdown("**Context (not part of the score)**")
+            for line in summary["notes"]:
+                st.markdown(f"- {line}")
+
+        st.markdown(f"**Typical forage for this species:** {', '.join(summary['forage'])}")
+        st.caption("Forage is species knowledge, not an observation of bait at this location.")
+        st.markdown(f"**Structure types it favors:** {', '.join(summary['structures'])}")
+
+    st.subheader(f"Top {len(summary['ranked'])} search zones")
+    st.dataframe(
+        [
+            {
+                "Rank": i,
+                "Score": sp["score"],
+                "Structure type to look for": sp["structure"],
+                "Direction": sp["cardinal"],
+                "Distance (NM)": sp["dist_nm"],
+                "Typical depth (ft)": sp["depth_ft"],
+                "Lat": sp["lat"],
+                "Lon": sp["lon"],
+            }
+            for i, sp in enumerate(summary["ranked"], start=1)
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+
+    forecast_section(
+        profile=profile,
+        hourly=hourly,
+        lat=float(lat),
+        lon=float(lon),
+        moon_phase=moon_phase,
+        fresh=fresh,
+        tide_info=tide_info,
+        tide_manual=not fresh and tide_input.startswith("Manual"),
+        light_manual=not light_input.startswith("Auto"),
+        now_utc=now_utc,
+        tz=tz,
+        tz_name=tz_name,
+    )
+
+
+main()
