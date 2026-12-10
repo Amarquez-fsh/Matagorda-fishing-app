@@ -4,7 +4,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-import requests
 import streamlit as st
 from streamlit_folium import st_folium
 from streamlit_js_eval import get_geolocation
@@ -221,38 +220,6 @@ def main() -> None:
         force_salt = sb.checkbox("Treat as saltwater anyway", key="force_salt")
 
     sb.subheader("Location")
-    place_query = sb.text_input(
-        "City, harbor, or area",
-        placeholder="e.g. Matagorda, Port Aransas, Galveston",
-        key="place_query",
-    )
-    if sb.button("Find area", key="find_area") and place_query.strip():
-        try:
-            resp = requests.get(
-                "https://geocoding-api.open-meteo.com/v1/search",
-                params={
-                    "name": place_query.strip(),
-                    "count": 5,
-                    "language": "en",
-                    "format": "json",
-                },
-                timeout=10,
-            )
-            resp.raise_for_status()
-            results = (resp.json() or {}).get("results") or []
-            if results:
-                best = results[0]
-                st.session_state["lat"] = float(best["latitude"])
-                st.session_state["lon"] = float(best["longitude"])
-                sb.success(
-                    f"Moved to {best.get('name')}"
-                    + (f", {best.get('admin1')}" if best.get("admin1") else "")
-                    + f" ({best['latitude']:.4f}, {best['longitude']:.4f})"
-                )
-            else:
-                sb.warning("No matching city, harbor, or area found.")
-        except Exception as e:
-            sb.warning(f"Area lookup failed: {net.short_err(e)}")
     if sb.checkbox("Use my GPS location", key="use_gps"):
         loc = get_geolocation()
         coords = (loc or {}).get("coords") if isinstance(loc, dict) else None
@@ -264,7 +231,6 @@ def main() -> None:
     lat = sb.number_input("Latitude", -90.0, 90.0, key="lat", format="%.4f", step=0.01)
     lon = sb.number_input("Longitude", -180.0, 180.0, key="lon", format="%.4f", step=0.01)
     radius_nm = sb.slider("Search radius (NM)", 0.5, 25.0, 5.0, 0.5, key="radius")
-    spot_count = sb.slider("Search spots", 15, 25, 20, 1, key="spot_count")
 
     sb.subheader("Water temperature")
     use_wt = sb.checkbox("I know the water temperature", key="use_wt")
@@ -379,4 +345,322 @@ def main() -> None:
         f"Times shown in your browser time zone ({tz_name}). Sun position is computed from "
         f"date, time and location. Moon: {moon_phase}. "
         f"UV index: {'n/a' if uv is None else f'{uv:.0f}'}; visibility: "
-        f"{'n/a' if vis
+        f"{'n/a' if vis is None else f'{vis:g} mi'}; cloud cover: "
+        f"{'n/a' if cl is None else f'{cl:.0f}%'} (model values)."
+    )
+
+    # ---- weather trends ---------------------------------------------------
+    st.subheader("Weather trends and outlook")
+    if trends is None:
+        st.info("Hourly trend data unavailable right now; trend analysis was skipped.")
+    else:
+        w1, w2, w3, w4 = st.columns(4)
+        d3 = trends["pressure_d3"]
+        w1.metric("Pressure trend", trends["pressure_label"],
+                  None if d3 is None else f"{d3:+.1f} hPa / 3 h", delta_color="off")
+        w2.metric("Wind steadiness (6 h)", trends["wind_steadiness"],
+                  None if trends["wind_shift_past6"] is None
+                  else f"{trends['wind_shift_past6']}° shift", delta_color="off")
+        w3.metric("Rain past 24 h / 72 h",
+                  f"{fmt_or_unavail(trends['rain_24h'], 'in', '.2f')} / "
+                  f"{fmt_or_unavail(trends['rain_72h'], 'in', '.2f')}")
+        o12 = trends["outlook"][12]
+        w4.metric("Rain next 12 h", fmt_or_unavail(o12["rain_in"], "in", ".2f"))
+        st.dataframe(
+            [
+                {
+                    "Window": f"Next {k} h",
+                    "Max wind (mph)": o["max_wind_mph"],
+                    "Max gust (mph)": o["max_gust_mph"],
+                    "Rain (in)": o["rain_in"],
+                    "Pressure change (hPa)": o["pressure_change_hpa"],
+                    "Temp change (°F)": o["temp_change_f"],
+                }
+                for k, o in trends["outlook"].items()
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+        st.caption(
+            "Past hours are model analysis and future hours are model forecast (Open-Meteo), "
+            f"valid {trends['valid_time']:%Y-%m-%d %H:%M} UTC. Front detection is a simple "
+            "heuristic, not a forecaster's analysis."
+        )
+
+    # ---- NOAA panel (saltwater) ------------------------------------------
+    if not fresh:
+        st.subheader("Tides and measured water data (NOAA)")
+        t1, t2, t3, t4 = st.columns(4)
+        if tide_info:
+            t1.metric("Tide stage", tide_info["state"])
+            t2.metric(
+                f"Next {tide_info['next_type'].lower()} tide",
+                f"in {fmt_duration(tide_info['mins_to_next'])}",
+                f"around {fmt_local(tide_info['next_time'], tz)}",
+                delta_color="off",
+            )
+            t3.metric("Tide range", f"{tide_info['range_ft']:.1f} ft")
+            t4.metric("Cycle (vs next 2 wks)", tide_info["cycle"].replace(" Tide", ""))
+            st.caption(
+                f"Predictions for {tide_info['station_name']} (#{tide_info['station_id']}), "
+                f"{tide_info['distance_nm']:.0f} NM away. Tide stage is from predicted "
+                "water level; current in passes and channels can turn later than the water "
+                "level does. Spring/neap compares this tide's range with the next ~2 weeks."
+            )
+        else:
+            t1.metric("Tide stage", "Unavailable")
+            st.caption("No NOAA tide prediction available for this location right now.")
+        mr1, mr2, mr3 = st.columns(3)
+        for col, key, unit, fmt in (
+            (mr1, "coops_wtmp_f", "°F", ".0f"),
+            (mr2, "buoy_wtmp_f", "°F", ".0f"),
+            (mr3, "buoy_wvht_m", "m", ".1f"),
+        ):
+            r = readings.get(key)
+            label = {"coops_wtmp_f": "Water temp (tide station)",
+                     "buoy_wtmp_f": "Water temp (buoy)",
+                     "buoy_wvht_m": "Wave height (buoy)"}[key]
+            col.metric(label, fmt_or_unavail(r.value if r else None, unit, fmt))
+            if r and r.value is not None:
+                col.caption(r.note)
+
+    # ---- effective tide inputs -------------------------------------------
+    tide_source_note = ""
+    if fresh:
+        tide_state, tide_cycle = "N/A", "N/A"
+    elif tide_input.startswith("Auto") and tide_info:
+        tide_state, tide_cycle = tide_info["state"], tide_info["cycle"]
+        tide_source_note = "NOAA prediction"
+    else:
+        tide_state, tide_cycle = tide_state_manual, tide_cycle_manual
+        tide_source_note = "your manual selection"
+        if tide_input.startswith("Auto"):
+            st.warning("NOAA tide data unavailable: using your manual tide selections.")
+
+    # ---- water temperature choice ----------------------------------------
+    measured = [
+        readings[k]
+        for k in ("coops_wtmp_f", "buoy_wtmp_f")
+        if k in readings and readings[k].value is not None
+    ]
+    measured.sort(key=lambda r: r.distance_nm if r.distance_nm is not None else 1e9)
+    if use_wt and wt_val is not None:
+        temp_f, temp_key, temp_note = float(wt_val), "USER", "Entered by you"
+    elif not fresh and measured and (measured[0].distance_nm or 0) <= MAX_MEASURED_TEMP_NM:
+        temp_f, temp_key = float(measured[0].value), "MEAS"  # type: ignore[arg-type]
+        temp_note = measured[0].note
+    elif not fresh and val["sst_f"] is not None:
+        temp_f, temp_key, temp_note = float(val["sst_f"]), "SST", "Model grid cell"
+    elif val["air_temp_f"] is not None:
+        temp_f, temp_key, temp_note = float(val["air_temp_f"]), "AIR", "Air temperature proxy"
+    else:
+        temp_f, temp_key, temp_note = None, "NONE", ""
+
+    kind_for = {"USER": "user-entered", "MEAS": "measured", "SST": "modeled",
+                "AIR": "estimated", "NONE": "unavailable"}
+    extras = [
+        Reading("Moon phase", None, moon_phase, "computed", "Mean synodic-month formula",
+                note="Astronomical approximation"),
+        Reading("Light window", None, light_window, light_kind,
+                "Solar-position calculation" if light_kind == "computed" else "You",
+                note="From sun elevation and time vs. solar noon" if light_kind == "computed"
+                else "Your manual selection"),
+        Reading("Sun elevation", sun["elevation_deg"], "°", "computed",
+                "NOAA solar-calculator equations", timestamp=f"{now_utc:%Y-%m-%d %H:%M} UTC",
+                grid_lat=float(lat), grid_lon=float(lon)),
+        Reading("Water clarity", None, clarity_level, "user-entered", "You"),
+        Reading("Water temperature used in scoring", temp_f, "°F", kind_for[temp_key],
+                "You" if temp_key == "USER" else "see note",
+                note=f"{TEMP_SOURCE_LABEL[temp_key]}. {temp_note}"),
+    ]
+    if not fresh:
+        if tide_source_note == "NOAA prediction" and tide_info:
+            prov = (f"NOAA CO-OPS predictions, {tide_info['station_name']} "
+                    f"(#{tide_info['station_id']})")
+            extras += [
+                Reading("Tide stage", None, tide_state, "forecast", prov,
+                        distance_nm=tide_info["distance_nm"],
+                        note="Derived from predicted high/low times"),
+                Reading("Tide cycle", None, tide_cycle, "forecast", prov,
+                        distance_nm=tide_info["distance_nm"],
+                        note=f"Range {tide_info['range_ft']} ft vs "
+                             f"{tide_info['mean_range_ft']} ft mean (ratio {tide_info['ratio']})"),
+            ]
+        else:
+            extras += [
+                Reading("Tide stage", None, tide_state, "user-entered", "You"),
+                Reading("Tide cycle", None, tide_cycle, "user-entered", "You"),
+            ]
+    if trends:
+        t_ts = f"{trends['valid_time']:%Y-%m-%d %H:%M} UTC"
+        for label, value, unit, kind in (
+            ("Pressure change, past 3 h", trends["pressure_d3"], "hPa", "modeled"),
+            ("Pressure change, past 24 h", trends["pressure_d24"], "hPa", "modeled"),
+            ("Pressure change, next 6 h", trends["pressure_f6"], "hPa", "forecast"),
+            ("Rain, past 24 h", trends["rain_24h"], "in", "modeled"),
+            ("Rain, past 48 h", trends["rain_48h"], "in", "modeled"),
+            ("Rain, past 72 h", trends["rain_72h"], "in", "modeled"),
+            ("Rain, next 12 h", trends["outlook"][12]["rain_in"], "in", "forecast"),
+            ("Wind direction steadiness (0-1)", trends["wind_r"], "", "computed"),
+            ("UV index", trends["uv_index"], "", "modeled"),
+            ("Solar radiation", trends["solar_wm2"], "W/m2", "modeled"),
+            ("Visibility", trends["visibility_mi"], "mi", "modeled"),
+        ):
+            extras.append(Reading(label, value, unit, kind if value is not None else "unavailable",
+                                  WEATHER_PROVIDER, timestamp=t_ts,
+                                  grid_lat=float(lat), grid_lon=float(lon)))
+    with st.expander("Data quality: where every value comes from"):
+        st.dataframe(data_quality_rows(readings, extras), width="stretch", hide_index=True)
+        st.caption(
+            "'measured' = reading from a real station/buoy (distance shown). 'modeled' = "
+            "output of a weather/ocean model at the grid cell shown, not a sensor at your "
+            "spot. 'forecast' = NOAA prediction. 'user-entered', 'computed' and "
+            "'estimated' are labeled as such."
+        )
+
+    # ---- scoring ----------------------------------------------------------
+    key_vars = ["wind_speed_mph", "wind_dir_deg", "wind_gusts_mph", "cloud_cover_pct",
+                "precip_in", "pressure_hpa"]
+    if not fresh:
+        key_vars += ["wave_height_m", "ocean_current_kts", "sst_f"]
+    completeness = sum(val.get(k) is not None for k in key_vars) / len(key_vars)
+
+    common = dict(
+        profile=profile,
+        zone_type=zone["zone"],
+        temp_f=temp_f,
+        wind_mph=val["wind_speed_mph"],
+        gusts_mph=val["wind_gusts_mph"],
+        wind_dir=val["wind_dir_deg"],
+        cloud_pct=val["cloud_cover_pct"],
+        precip_in=val["precip_in"],
+        pressure_hpa=val["pressure_hpa"],
+        tide_state=tide_state,
+        tide_cycle=tide_cycle,
+        moon_phase=moon_phase,
+        light_window=light_window,
+    )
+    spots = generate_all_candidate_spots(
+        center_lat=float(lat), center_lon=float(lon), radius_nm=float(radius_nm), **common
+    )
+    heat_points = build_species_heat_points(
+        profile=profile, spots=spots, center_lat=float(lat), center_lon=float(lon)
+    )
+    summary = summarize_species(
+        spots=spots,
+        temp_source=temp_key,
+        clarity_level=clarity_level,
+        data_completeness=completeness,
+        forecast_window="Now (current conditions)",
+        context_notes=trend_notes(trends) if trends else [],
+        **common,
+    )
+
+    if not summary["zone_ok"]:
+        st.warning(
+            f"{profile.common_name} is mainly a {profile.category.lower()} species, which "
+            f"is a poor match for '{zone['zone']}'. Scores are reduced. Change the water "
+            "type if that is wrong."
+        )
+
+    # ---- layout -----------------------------------------------------------
+    left, right = st.columns([3, 2])
+
+    with left:
+        st.subheader(f"Estimated search zones: {profile.common_name}")
+        fmap = build_map(
+            lat=float(lat),
+            lon=float(lon),
+            radius_nm=float(radius_nm),
+            heat_points=heat_points,
+            top_spots=summary["ranked"],
+        )
+        st_folium(fmap, height=560, use_container_width=True, returned_objects=[])
+        st.caption(
+            "Heat map = condition scores on a grid around the search center (wind, tide, "
+            "light, temperature). It does NOT show surveyed structure, depth or fish. "
+            "Orange markers are the top 5 zones. Scores use current conditions only."
+        )
+
+    with right:
+        st.subheader(profile.common_name)
+        st.caption(f"{profile.scientific_name} · {profile.category}")
+
+        m1, m2, m3 = st.columns(3)
+        hs = summary["habitat_suitability"]
+        m1.metric("Habitat fit", "Unknown" if hs is None else f"{hs}%")
+        m2.metric("Feeding", f"{summary['feeding_activity']}% ({summary['activity_label']})")
+        m3.metric("Confidence", f"{summary['confidence']}%")
+        st.caption(
+            "Confidence reflects data availability and is capped at 60% until real habitat "
+            "data is added."
+        )
+
+        top = summary["top"]
+        st.markdown(
+            f"**Top-scoring zone:** {top['cardinal']} of center, {top['dist_nm']} NM "
+            f"({top['lat']:.4f}, {top['lon']:.4f}). Look for "
+            f"{top['structure'].lower()}; typical depth about {top['depth_ft']} ft "
+            "(species-range estimate, not a depth reading)."
+        )
+
+        st.markdown(
+            "**Recommended tackle**" + (" (stained / windy)" if summary["is_stained"] else " (clear)")
+        )
+        t = summary["tackle"]
+        st.markdown(
+            f"- **Lure/bait:** {t['bait_lure']}\n"
+            f"- **Color:** {t['color']}\n"
+            f"- **Size/weight:** {t['size_weight']}\n"
+            f"- **Presentation:** {t['presentation']}"
+        )
+
+        st.markdown("**Why**")
+        for line in summary["why"]:
+            st.markdown(f"- {line}")
+
+        if summary["notes"]:
+            st.markdown("**Context (not part of the score)**")
+            for line in summary["notes"]:
+                st.markdown(f"- {line}")
+
+        st.markdown(f"**Typical forage for this species:** {', '.join(summary['forage'])}")
+        st.caption("Forage is species knowledge, not an observation of bait at this location.")
+        st.markdown(f"**Structure types it favors:** {', '.join(summary['structures'])}")
+
+    st.subheader("Top 5 search zones")
+    st.dataframe(
+        [
+            {
+                "Rank": i,
+                "Score": sp["score"],
+                "Structure type to look for": sp["structure"],
+                "Direction": sp["cardinal"],
+                "Distance (NM)": sp["dist_nm"],
+                "Typical depth (ft)": sp["depth_ft"],
+                "Lat": sp["lat"],
+                "Lon": sp["lon"],
+            }
+            for i, sp in enumerate(summary["ranked"], start=1)
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+
+    forecast_section(
+        profile=profile,
+        hourly=hourly,
+        lat=float(lat),
+        lon=float(lon),
+        moon_phase=moon_phase,
+        fresh=fresh,
+        tide_info=tide_info,
+        tide_manual=not fresh and tide_input.startswith("Manual"),
+        light_manual=not light_input.startswith("Auto"),
+        now_utc=now_utc,
+        tz=tz,
+        tz_name=tz_name,
+    )
+
+
+main()
