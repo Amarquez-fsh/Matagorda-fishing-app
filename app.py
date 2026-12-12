@@ -334,4 +334,170 @@ def main() -> None:
         noaa_readings, tide_info, noaa_errors = fetch_noaa(float(lat), float(lon), now_utc)
         readings.update(noaa_readings)
         errors.update(noaa_errors)
-    val = {k: r
+    val = {k: r.value for k, r in readings.items()}
+
+    sun = sun_summary(float(lat), float(lon), now_utc)
+    tz, tz_name = viewer_tz()
+    trends: dict[str, Any] | None = None
+    hourly: dict[str, Any] | None = None
+    try:
+        hourly = fetch_hourly(float(lat), float(lon))
+        trends = compute_trends(hourly, now_utc)
+    except Exception as e:
+        errors["weather-trends"] = net.short_err(e)
+    if light_input.startswith("Auto"):
+        light_window, light_kind = sun["window"], "computed"
+    else:
+        light_window, light_kind = light_manual, "user-entered"
+
+    if errors:
+        st.warning(
+            "Some data requests failed or returned nothing. Affected values are shown as "
+            "'Unavailable' and left out of scoring (not replaced with defaults): "
+            + "; ".join(f"{k}: {v}" for k, v in errors.items())
+        )
+
+    st.subheader("Current conditions")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Air temp", fmt_or_unavail(val["air_temp_f"], "°F", ".0f"))
+    wind_txt = (
+        "Unavailable"
+        if val["wind_speed_mph"] is None
+        else f"{val['wind_speed_mph']:.0f} mph"
+        + (f" {cardinal(val['wind_dir_deg'])}" if val["wind_dir_deg"] is not None else "")
+    )
+    c2.metric("Wind", wind_txt)
+    c3.metric("Gusts", fmt_or_unavail(val["wind_gusts_mph"], "mph", ".0f"))
+    c4.metric("Pressure", fmt_or_unavail(val["pressure_hpa"], "hPa", ".0f"))
+    c5, c6, c7, c8 = st.columns(4)
+    c5.metric("Cloud cover", fmt_or_unavail(val["cloud_cover_pct"], "%", ".0f"))
+    c6.metric("Precip", fmt_or_unavail(val["precip_in"], "in", ".2f"))
+    c7.metric("Sea surface temp (model)", fmt_or_unavail(val["sst_f"], "°F", ".0f"))
+    c8.metric("Wave height (model)", fmt_or_unavail(val["wave_height_m"], "m"))
+
+    getattr(st, zone["level"] if zone["level"] in ("success", "warning", "info") else "info")(
+        zone["msg"]
+    )
+    if not zone["ok"]:
+        st.stop()
+
+    st.subheader("Light")
+    l1, l2, l3, l4 = st.columns(4)
+    l1.metric("Light window", light_window)
+    l2.metric("Sun angle", f"{sun['elevation_deg']:.0f}°")
+    ns, nd = sun["next_sunrise"], sun["next_civil_dawn"]
+    nss, ndu = sun["next_sunset"], sun["next_civil_dusk"]
+    l3.metric("Next sunrise", fmt_local(ns, tz),
+              None if ns is None else f"first light {fmt_local(nd, tz)}", delta_color="off")
+    l4.metric("Next sunset", fmt_local(nss, tz),
+              None if nss is None else f"last light {fmt_local(ndu, tz)}", delta_color="off")
+    uv = trends["uv_index"] if trends else None
+    vis = trends["visibility_mi"] if trends else None
+    cl = val["cloud_cover_pct"]
+    st.caption(
+        f"Times shown in your browser time zone ({tz_name}). Sun position is computed from "
+        f"date, time and location. Moon: {moon_phase}. "
+        f"UV index: {'n/a' if uv is None else f'{uv:.0f}'}; visibility: "
+        f"{'n/a' if vis is None else f'{vis:g} mi'}; cloud cover: "
+        f"{'n/a' if cl is None else f'{cl:.0f}%'} (model values)."
+    )
+
+    st.subheader("Weather trends and outlook")
+    if trends is None:
+        st.info("Hourly trend data unavailable right now; trend analysis was skipped.")
+    else:
+        w1, w2, w3, w4 = st.columns(4)
+        d3 = trends["pressure_d3"]
+        w1.metric("Pressure trend", trends["pressure_label"],
+                  None if d3 is None else f"{d3:+.1f} hPa / 3 h", delta_color="off")
+        w2.metric("Wind steadiness (6 h)", trends["wind_steadiness"],
+                  None if trends["wind_shift_past6"] is None
+                  else f"{trends['wind_shift_past6']}° shift", delta_color="off")
+        w3.metric("Rain past 24 h / 72 h",
+                  f"{fmt_or_unavail(trends['rain_24h'], 'in', '.2f')} / "
+                  f"{fmt_or_unavail(trends['rain_72h'], 'in', '.2f')}")
+        o12 = trends["outlook"][12]
+        w4.metric("Rain next 12 h", fmt_or_unavail(o12["rain_in"], "in", ".2f"))
+        st.dataframe(
+            [
+                {
+                    "Window": f"Next {k} h",
+                    "Max wind (mph)": o["max_wind_mph"],
+                    "Max gust (mph)": o["max_gust_mph"],
+                    "Rain (in)": o["rain_in"],
+                    "Pressure change (hPa)": o["pressure_change_hpa"],
+                    "Temp change (°F)": o["temp_change_f"],
+                }
+                for k, o in trends["outlook"].items()
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+        st.caption(
+            "Past hours are model analysis and future hours are model forecast (Open-Meteo), "
+            f"valid {trends['valid_time']:%Y-%m-%d %H:%M} UTC. Front detection is a simple "
+            "heuristic, not a forecaster's analysis."
+        )
+
+    if not fresh:
+        st.subheader("Tides and measured water data (NOAA)")
+        t1, t2, t3, t4 = st.columns(4)
+        if tide_info:
+            t1.metric("Tide stage", tide_info["state"])
+            t2.metric(
+                f"Next {tide_info['next_type'].lower()} tide",
+                f"in {fmt_duration(tide_info['mins_to_next'])}",
+                f"around {fmt_local(tide_info['next_time'], tz)}",
+                delta_color="off",
+            )
+            t3.metric("Tide range", f"{tide_info['range_ft']:.1f} ft")
+            t4.metric("Cycle (vs next 2 wks)", tide_info["cycle"].replace(" Tide", ""))
+            st.caption(
+                f"Predictions for {tide_info['station_name']} (#{tide_info['station_id']}), "
+                f"{tide_info['distance_nm']:.0f} NM away. Tide stage is from predicted "
+                "water level; current in passes and channels can turn later than the water "
+                "level does. Spring/neap compares this tide's range with the next ~2 weeks."
+            )
+        else:
+            t1.metric("Tide stage", "Unavailable")
+            st.caption("No NOAA tide prediction available for this location right now.")
+        mr1, mr2, mr3 = st.columns(3)
+        for col, key, unit, fmt in (
+            (mr1, "coops_wtmp_f", "°F", ".0f"),
+            (mr2, "buoy_wtmp_f", "°F", ".0f"),
+            (mr3, "buoy_wvht_m", "m", ".1f"),
+        ):
+            r = readings.get(key)
+            label = {"coops_wtmp_f": "Water temp (tide station)",
+                     "buoy_wtmp_f": "Water temp (buoy)",
+                     "buoy_wvht_m": "Wave height (buoy)"}[key]
+            col.metric(label, fmt_or_unavail(r.value if r else None, unit, fmt))
+            if r and r.value is not None:
+                col.caption(r.note)
+
+    tide_source_note = ""
+    if fresh:
+        tide_state, tide_cycle = "N/A", "N/A"
+    elif tide_input.startswith("Auto") and tide_info:
+        tide_state, tide_cycle = tide_info["state"], tide_info["cycle"]
+        tide_source_note = "NOAA prediction"
+    else:
+        tide_state, tide_cycle = tide_state_manual, tide_cycle_manual
+        tide_source_note = "your manual selection"
+        if tide_input.startswith("Auto"):
+            st.warning("NOAA tide data unavailable: using your manual tide selections.")
+
+    measured = [
+        readings[k]
+        for k in ("coops_wtmp_f", "buoy_wtmp_f")
+        if k in readings and readings[k].value is not None
+    ]
+    measured.sort(key=lambda r: r.distance_nm if r.distance_nm is not None else 1e9)
+    if use_wt and wt_val is not None:
+        temp_f, temp_key, temp_note = float(wt_val), "USER", "Entered by you"
+    elif not fresh and measured and (measured[0].distance_nm or 0) <= MAX_MEASURED_TEMP_NM:
+        temp_f, temp_key = float(measured[0].value), "MEAS"
+        temp_note = measured[0].note
+    elif not fresh and val["sst_f"] is not None:
+        temp_f, temp_key, temp_note = float(val["sst_f"]), "SST", "Model grid cell"
+    elif val["air_temp_f"] is not None
