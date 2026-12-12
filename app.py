@@ -24,7 +24,7 @@ from fishing.scoring import TEMP_SOURCE_LABEL, generate_all_candidate_spots, sum
 from fishing.species import SPECIES_DB
 from fishing.weather import compute_trends, fetch_conditions, fetch_hourly, forecast_hours, trend_notes
 from fishing.zones import SALTWATER_ZONES, check_zone
-
+from fishing.catch_ui import render_catch_page
 st.set_page_config(
     page_title="Saltwater & Freshwater Fishing Intelligence",
     layout="wide",
@@ -228,6 +228,10 @@ def forecast_section(
 
 
 def main() -> None:
+    page = st.sidebar.radio("Page", ["Conditions & forecast", "Catch log & learned spots"], key="page")
+    if page.startswith("Catch"):
+        render_catch_page()
+        return
     st.title("Saltwater & Freshwater Fishing Intelligence")
     st.caption(
         "Prototype. Weather and ocean model values come from Open-Meteo. Tides, buoy "
