@@ -8,6 +8,7 @@ from typing import Any
 import uuid
 
 from PIL import ExifTags, Image
+import folium
 import numpy as np
 import pandas as pd
 import requests
@@ -20,8 +21,7 @@ from fishing.astro import moon_phase_name, suggest_light_window, suggest_tide_cy
 from fishing.constants import DEFAULT_LAT, DEFAULT_LON, LIGHT_WINDOWS, MOON_PHASES, TIDE_CYCLES, WEATHER_PROVIDER
 from fishing.forecast import WINDOWS, best_times, hourly_feeding, window_summary
 from fishing.formatting import fmt_duration, fmt_hour, fmt_local, fmt_or_unavail, viewer_tz
-from fishing.geo import cardinal, norm_deg, offset_nm
-from fishing.mapview import build_map
+from fishing.geo import cardinal, norm_deg
 from fishing.models import Reading
 from fishing.noaa import MAX_MEASURED_TEMP_NM, fetch_noaa, fetch_tide_events
 from fishing.scoring import TEMP_SOURCE_LABEL, generate_all_candidate_spots, summarize_species
@@ -367,15 +367,69 @@ def score_catches_for_conditions(
     return spots
 
 
-def learned_heat_points(learned_spots: list[dict[str, Any]]) -> list[list[float]]:
-    pts: list[list[float]] = []
-    for sp in learned_spots:
-        w = max(0.2, min(1.0, sp["score"] / 100.0))
-        pts.append([sp["lat"], sp["lon"], round(w, 3)])
-        for idx in range(3):
-            n_lat, n_lon = offset_nm(sp["lat"], sp["lon"], 0.08 + idx * 0.03, idx * 120.0)
-            pts.append([n_lat, n_lon, round(max(0.15, w * 0.7), 3)])
-    return pts
+def build_catches_only_map(
+    df: pd.DataFrame,
+    *,
+    center_lat: float,
+    center_lon: float,
+) -> folium.Map:
+    valid = df.copy()
+    if not valid.empty:
+        valid["lat"] = pd.to_numeric(valid["lat"], errors="coerce")
+        valid["lon"] = pd.to_numeric(valid["lon"], errors="coerce")
+        valid = valid.dropna(subset=["lat", "lon"])
+
+    if not valid.empty:
+        latest = valid.iloc[-1]
+        map_lat = float(latest["lat"])
+        map_lon = float(latest["lon"])
+        zoom = 12
+    else:
+        map_lat = float(center_lat)
+        map_lon = float(center_lon)
+        zoom = 11
+
+    fmap = folium.Map(location=[map_lat, map_lon], zoom_start=zoom, tiles="OpenStreetMap")
+
+    for row in valid.itertuples():
+        c_lat = float(row.lat)
+        c_lon = float(row.lon)
+        sp = str(row.species) if pd.notna(row.species) else "Catch"
+        b_color = str(row.bait_color).strip() if pd.notna(row.bait_color) else ""
+        b_type = str(row.bait_type).strip() if pd.notna(row.bait_type) else ""
+        lure = f"{b_color} {b_type}".strip()
+        ts = str(row.timestamp) if pd.notna(row.timestamp) else ""
+
+        cond_parts = []
+        if pd.notna(row.temp_f):
+            cond_parts.append(f"{float(row.temp_f):.0f}°F")
+        if pd.notna(row.wind_mph):
+            wdir = cardinal(float(row.wind_dir_deg)) if pd.notna(row.wind_dir_deg) else ""
+            cond_parts.append(f"{float(row.wind_mph):.0f} mph {wdir}".strip())
+        if pd.notna(row.pressure_hpa):
+            cond_parts.append(f"{float(row.pressure_hpa):.0f} hPa")
+        cond_str = ", ".join(cond_parts)
+
+        note_str = str(row.notes).strip() if pd.notna(row.notes) else ""
+        popup_lines = [f"<b>{sp}</b>"]
+        if ts:
+            popup_lines.append(f"Time: {ts}")
+        if lure:
+            popup_lines.append(f"Lure/Bait: {lure}")
+        if cond_str:
+            popup_lines.append(f"Weather: {cond_str}")
+        popup_lines.append(f"Coords: {c_lat:.5f}, {c_lon:.5f}")
+        if note_str:
+            popup_lines.append(f"Notes: {note_str}")
+
+        folium.Marker(
+            location=[c_lat, c_lon],
+            tooltip=f"{sp} — {lure}" if lure else sp,
+            popup=folium.Popup("<br>".join(popup_lines), max_width=300),
+            icon=folium.Icon(color="blue", icon="fish", prefix="fa"),
+        ).add_to(fmap)
+
+    return fmap
 
 
 def data_quality_rows(
@@ -545,6 +599,29 @@ def _parse_catch_dt(ts_val: Any) -> datetime:
         return datetime.now()
 
 
+def _poll_live_gps() -> tuple[float | None, float | None]:
+    try:
+        loc = get_geolocation(component_key="auto_live_gps")
+        coords = (loc or {}).get("coords") if isinstance(loc, dict) else None
+        if coords and "latitude" in coords and "longitude" in coords:
+            glat = float(coords["latitude"])
+            glon = float(coords["longitude"])
+            st.session_state["live_gps_lat"] = glat
+            st.session_state["live_gps_lon"] = glon
+            if not st.session_state.get("gps_initialized"):
+                st.session_state["lat"] = glat
+                st.session_state["lon"] = glon
+                st.session_state["gps_initialized"] = True
+            return glat, glon
+    except Exception:
+        pass
+    saved_lat = st.session_state.get("live_gps_lat")
+    saved_lon = st.session_state.get("live_gps_lon")
+    if saved_lat is not None and saved_lon is not None:
+        return float(saved_lat), float(saved_lon)
+    return None, None
+
+
 def main() -> None:
     st.title("Saltwater & Freshwater Fishing Intelligence")
     st.caption(
@@ -557,6 +634,7 @@ def main() -> None:
     if "lon" not in st.session_state:
         st.session_state["lon"] = DEFAULT_LON
 
+    live_lat, live_lon = _poll_live_gps()
     catch_df = load_catch_log()
 
     sb = st.sidebar
@@ -577,6 +655,11 @@ def main() -> None:
         force_salt = sb.checkbox("Treat as saltwater anyway", key="force_salt")
 
     sb.subheader("Location")
+    if live_lat is not None and live_lon is not None:
+        sb.success(f"Live GPS active: {live_lat:.5f}, {live_lon:.5f}")
+    else:
+        sb.info("Allow browser location access to auto-track your live GPS.")
+
     place_query = sb.text_input(
         "City, port, or area",
         placeholder="e.g. Matagorda, Port Aransas, Galveston",
@@ -609,14 +692,6 @@ def main() -> None:
                 sb.warning("No matching city, port, or area found.")
         except Exception as e:
             sb.warning(f"Location lookup failed: {net.short_err(e)}")
-    if sb.checkbox("Use my GPS location", key="use_gps"):
-        loc = get_geolocation()
-        coords = (loc or {}).get("coords") if isinstance(loc, dict) else None
-        if coords and "latitude" in coords and "longitude" in coords:
-            st.session_state["lat"] = float(coords["latitude"])
-            st.session_state["lon"] = float(coords["longitude"])
-        else:
-            sb.info("Waiting for browser location permission...")
     lat = sb.number_input("Latitude", -90.0, 90.0, key="lat", format="%.4f", step=0.01)
     lon = sb.number_input("Longitude", -180.0, 180.0, key="lon", format="%.4f", step=0.01)
     radius_nm = sb.slider("Search radius (NM)", 0.5, 25.0, 5.0, 0.5, key="radius")
@@ -716,9 +791,9 @@ def main() -> None:
             + "; ".join(f"{k}: {v}" for k, v in errors.items())
         )
 
-    with st.expander("Log a catch from photo (auto-fills GPS, time & weather)", expanded=False):
+    with st.expander("Log a catch from photo (uses live GPS & auto-fills weather)", expanded=False):
         photo_file = st.file_uploader(
-            "Upload original catch photo (JPG/JPEG/PNG)",
+            "Upload catch photo (JPG/JPEG/PNG)",
             type=["jpg", "jpeg", "png", "webp"],
             key="catch_photo_upload",
         )
@@ -726,15 +801,17 @@ def main() -> None:
         if photo_file is not None:
             st.image(photo_file, width=260)
             p_lat, p_lon, p_dt = extract_photo_meta(photo_file)
-            if p_lat is not None and p_dt is not None:
-                st.success(f"Extracted GPS ({p_lat:.5f}, {p_lon:.5f}) and timestamp ({p_dt:%Y-%m-%d %H:%M}).")
-            elif p_dt is not None:
-                st.info("Extracted timestamp from photo; no GPS tag found. Confirm coordinates below.")
-            else:
-                st.info("No EXIF GPS/time found in photo; using current location/time as starting values.")
 
-        init_lat = float(p_lat) if p_lat is not None else float(lat)
-        init_lon = float(p_lon) if p_lon is not None else float(lon)
+        if live_lat is not None and live_lon is not None:
+            init_lat, init_lon = float(live_lat), float(live_lon)
+            st.success(f"Catch location set to your live GPS ({init_lat:.5f}, {init_lon:.5f}).")
+        elif p_lat is not None and p_lon is not None:
+            init_lat, init_lon = float(p_lat), float(p_lon)
+            st.info(f"Using photo GPS ({init_lat:.5f}, {init_lon:.5f}) since live browser GPS is unavailable.")
+        else:
+            init_lat, init_lon = float(lat), float(lon)
+            st.info("Using current map coordinates (enable browser GPS for automatic live location).")
+
         init_dt = p_dt if p_dt is not None else datetime.now()
         auto_w = fetch_photo_weather(init_lat, init_lon, p_dt)
 
@@ -760,19 +837,21 @@ def main() -> None:
             c_cloud = fw5.number_input("Clouds (%)", value=float(auto_w["cloud_pct"]), step=5.0)
 
             c_notes = st.text_input("Notes (optional)", placeholder="e.g. Cold front wind on grass/oyster edge")
-            save_btn = st.form_submit_button("Save catch & update spot recommendations", type="primary")
+            save_btn = st.form_submit_button("Save catch & update map", type="primary")
             if save_btn:
                 if not c_bait_color.strip():
                     st.error("Enter the bait or lure color.")
                 else:
                     dt_full = datetime.combine(c_date, c_time)
                     saved_photo_path = save_uploaded_photo(photo_file)
+                    final_lat = float(live_lat) if live_lat is not None else float(c_lat)
+                    final_lon = float(live_lon) if live_lon is not None else float(c_lon)
                     append_catch_row(
                         {
                             "catch_id": uuid.uuid4().hex[:10],
                             "timestamp": dt_full.strftime("%Y-%m-%d %H:%M"),
-                            "lat": round(float(c_lat), 5),
-                            "lon": round(float(c_lon), 5),
+                            "lat": round(final_lat, 5),
+                            "lon": round(final_lon, 5),
                             "species": c_species,
                             "bait_type": c_bait_type,
                             "bait_color": c_bait_color.strip().title(),
@@ -785,7 +864,7 @@ def main() -> None:
                             "photo_path": saved_photo_path,
                         }
                     )
-                    st.success("Catch saved. Spot recommendations updated from your log.")
+                    st.success("Catch saved at your location and added to the map.")
                     st.rerun()
 
     st.subheader("Current conditions")
@@ -1054,8 +1133,6 @@ def main() -> None:
     )
 
     using_learned = len(learned_spots) > 0
-    active_spots = learned_spots[:5] if using_learned else summary["ranked"]
-    heat_points = learned_heat_points(learned_spots) if using_learned else []
 
     if not summary["zone_ok"]:
         st.warning(
@@ -1067,25 +1144,17 @@ def main() -> None:
     left, right = st.columns([3, 2])
 
     with left:
-        st.subheader(f"Recommended spots: {profile.common_name}")
-        fmap = build_map(
-            lat=float(lat),
-            lon=float(lon),
-            radius_nm=float(radius_nm),
-            heat_points=heat_points,
-            top_spots=active_spots,
+        st.subheader("Logged catches map")
+        fmap = build_catches_only_map(
+            catch_df,
+            center_lat=float(lat),
+            center_lon=float(lon),
         )
         st_folium(fmap, height=560, use_container_width=True, returned_objects=[])
-        if using_learned:
-            st.caption(
-                "Markers show spots ranked by how closely past logged catches match current/selected "
-                "weather conditions (temperature, wind speed/direction, pressure, cloud cover)."
-            )
+        if catch_df.empty:
+            st.caption("No catches logged yet. Log a catch above to place a marker on this map.")
         else:
-            st.caption(
-                "No logged catches yet for this area/species; showing heuristic search zones until "
-                "catches are logged."
-            )
+            st.caption(f"Showing only your {len(catch_df)} logged catch(es). Click any pin for catch details.")
 
     with right:
         st.subheader(profile.common_name)
@@ -1097,8 +1166,8 @@ def main() -> None:
         m2.metric("Feeding", f"{summary['feeding_activity']}% ({summary['activity_label']})")
         m3.metric("Confidence", f"{summary['confidence']}%")
 
-        top = active_spots[0]
         if using_learned:
+            top = learned_spots[0]
             st.markdown(
                 f"**Top condition match:** {top['cardinal']} of center, {top['dist_nm']} NM "
                 f"({top['lat']:.4f}, {top['lon']:.4f}) — **Match: {top['score']}%** across "
@@ -1107,12 +1176,6 @@ def main() -> None:
             st.markdown(f"**Logged lure that worked here:** **{top['lure']}**")
             if top["notes"]:
                 st.caption(f"Catch note: {top['notes']}")
-        else:
-            st.markdown(
-                f"**Top-scoring zone:** {top['cardinal']} of center, {top['dist_nm']} NM "
-                f"({top['lat']:.4f}, {top['lon']:.4f}). Look for "
-                f"{top['structure'].lower()}; typical depth about {top['depth_ft']} ft."
-            )
 
         st.markdown(
             "**Recommended tackle**" + (" (stained / windy)" if summary["is_stained"] else " (clear)")
@@ -1129,8 +1192,8 @@ def main() -> None:
         for line in summary["why"]:
             st.markdown(f"- {line}")
 
-    st.subheader("Top recommended spots")
     if using_learned:
+        st.subheader("Condition-matched spots from your catches")
         st.dataframe(
             [
                 {
@@ -1145,25 +1208,7 @@ def main() -> None:
                     "Lat": sp["lat"],
                     "Lon": sp["lon"],
                 }
-                for i, sp in enumerate(active_spots, start=1)
-            ],
-            width="stretch",
-            hide_index=True,
-        )
-    else:
-        st.dataframe(
-            [
-                {
-                    "Rank": i,
-                    "Score": sp["score"],
-                    "Structure type to look for": sp["structure"],
-                    "Direction": sp["cardinal"],
-                    "Distance (NM)": sp["dist_nm"],
-                    "Typical depth (ft)": sp["depth_ft"],
-                    "Lat": sp["lat"],
-                    "Lon": sp["lon"],
-                }
-                for i, sp in enumerate(active_spots, start=1)
+                for i, sp in enumerate(learned_spots[:5], start=1)
             ],
             width="stretch",
             hide_index=True,
@@ -1222,7 +1267,7 @@ def main() -> None:
 
                 if st.button("Delete this catch", type="secondary", key=f"del_btn_{selected_id}"):
                     delete_catch_row(selected_id)
-                    st.success("Catch deleted and spot recommendations updated.")
+                    st.success("Catch deleted and map updated.")
                     st.rerun()
 
             with edit_col:
