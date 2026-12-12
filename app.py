@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 import math
 import os
 from typing import Any
+import uuid
 
 from PIL import ExifTags, Image
 import numpy as np
@@ -35,8 +36,10 @@ st.set_page_config(
 )
 
 DATA_DIR = "data"
+PHOTO_DIR = os.path.join(DATA_DIR, "photos")
 CATCH_CSV = os.path.join(DATA_DIR, "catches.csv")
 CATCH_COLS = [
+    "catch_id",
     "timestamp",
     "lat",
     "lon",
@@ -49,11 +52,26 @@ CATCH_COLS = [
     "pressure_hpa",
     "cloud_pct",
     "notes",
+    "photo_path",
+]
+
+BAIT_TYPES = [
+    "Paddle tail",
+    "Soft plastic jerkbait",
+    "Topwater plug",
+    "Spoon",
+    "Popping cork + shrimp",
+    "Live shrimp",
+    "Live baitfish",
+    "Cut bait",
+    "Crankbait / spinnerbait",
+    "Other",
 ]
 
 
 def ensure_catch_store() -> None:
     os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(PHOTO_DIR, exist_ok=True)
     if not os.path.exists(CATCH_CSV):
         pd.DataFrame(columns=CATCH_COLS).to_csv(CATCH_CSV, index=False)
 
@@ -61,16 +79,66 @@ def ensure_catch_store() -> None:
 def load_catch_log() -> pd.DataFrame:
     ensure_catch_store()
     df = pd.read_csv(CATCH_CSV)
+    changed = False
     for col in CATCH_COLS:
         if col not in df.columns:
-            df[col] = np.nan
-    return df[CATCH_COLS]
+            df[col] = "" if col in ("catch_id", "photo_path", "notes") else np.nan
+            changed = True
+    if not df.empty:
+        missing_ids = df["catch_id"].isna() | (df["catch_id"].astype(str).str.strip() == "")
+        if missing_ids.any():
+            df.loc[missing_ids, "catch_id"] = [uuid.uuid4().hex[:10] for _ in range(int(missing_ids.sum()))]
+            changed = True
+    df = df[CATCH_COLS]
+    if changed:
+        df.to_csv(CATCH_CSV, index=False)
+    return df
+
+
+def save_uploaded_photo(uploaded: Any) -> str:
+    if uploaded is None:
+        return ""
+    ensure_catch_store()
+    uploaded.seek(0)
+    ext = os.path.splitext(str(uploaded.name))[1].lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        ext = ".jpg"
+    fname = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}{ext}"
+    fpath = os.path.join(PHOTO_DIR, fname)
+    with open(fpath, "wb") as f:
+        f.write(uploaded.read())
+    return fpath
 
 
 def append_catch_row(row: dict[str, Any]) -> None:
     df = load_catch_log()
     updated = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
     updated.to_csv(CATCH_CSV, index=False)
+
+
+def update_catch_row(catch_id: str, updated_fields: dict[str, Any]) -> None:
+    df = load_catch_log()
+    mask = df["catch_id"].astype(str) == str(catch_id)
+    if mask.any():
+        for k, v in updated_fields.items():
+            if k in df.columns:
+                df.loc[mask, k] = v
+        df.to_csv(CATCH_CSV, index=False)
+
+
+def delete_catch_row(catch_id: str) -> None:
+    df = load_catch_log()
+    mask = df["catch_id"].astype(str) == str(catch_id)
+    if mask.any():
+        for p in df.loc[mask, "photo_path"].dropna():
+            p_str = str(p).strip()
+            if p_str and os.path.exists(p_str):
+                try:
+                    os.remove(p_str)
+                except OSError:
+                    pass
+        df = df[~mask].reset_index(drop=True)
+        df.to_csv(CATCH_CSV, index=False)
 
 
 def _exif_to_deg(vals: Any) -> float:
@@ -470,6 +538,13 @@ def forecast_section(
     )
 
 
+def _parse_catch_dt(ts_val: Any) -> datetime:
+    try:
+        return datetime.strptime(str(ts_val).strip(), "%Y-%m-%d %H:%M")
+    except Exception:
+        return datetime.now()
+
+
 def main() -> None:
     st.title("Saltwater & Freshwater Fishing Intelligence")
     st.caption(
@@ -586,9 +661,10 @@ def main() -> None:
     )
 
     sb.subheader("Catch Log Backup")
+    export_cols = [c for c in CATCH_COLS if c != "photo_path"]
     sb.download_button(
         label="Download catches.csv",
-        data=catch_df.to_csv(index=False).encode("utf-8"),
+        data=catch_df[export_cols].to_csv(index=False).encode("utf-8"),
         file_name="catches.csv",
         mime="text/csv",
         key="dl_catches_csv",
@@ -596,7 +672,13 @@ def main() -> None:
     restore_file = sb.file_uploader("Restore / merge catches.csv", type=["csv"], key="ul_catches_csv")
     if restore_file is not None:
         incoming = pd.read_csv(restore_file)
-        merged = pd.concat([catch_df, incoming], ignore_index=True).drop_duplicates(
+        for col in CATCH_COLS:
+            if col not in incoming.columns:
+                incoming[col] = "" if col in ("catch_id", "photo_path", "notes") else np.nan
+        missing_inc = incoming["catch_id"].isna() | (incoming["catch_id"].astype(str).str.strip() == "")
+        if missing_inc.any():
+            incoming.loc[missing_inc, "catch_id"] = [uuid.uuid4().hex[:10] for _ in range(int(missing_inc.sum()))]
+        merged = pd.concat([catch_df, incoming[CATCH_COLS]], ignore_index=True).drop_duplicates(
             subset=["timestamp", "lat", "lon", "species"]
         )
         merged.to_csv(CATCH_CSV, index=False)
@@ -661,21 +743,7 @@ def main() -> None:
             all_species = list(SPECIES_DB.keys())
             sp_idx = all_species.index(species_name) if species_name in all_species else 0
             c_species = fc1.selectbox("Species caught", all_species, index=sp_idx)
-            c_bait_type = fc2.selectbox(
-                "Bait / lure type",
-                [
-                    "Paddle tail",
-                    "Soft plastic jerkbait",
-                    "Topwater plug",
-                    "Spoon",
-                    "Popping cork + shrimp",
-                    "Live shrimp",
-                    "Live baitfish",
-                    "Cut bait",
-                    "Crankbait / spinnerbait",
-                    "Other",
-                ],
-            )
+            c_bait_type = fc2.selectbox("Bait / lure type", BAIT_TYPES)
             c_bait_color = fc3.text_input("Bait / lure color", placeholder="e.g. Chartreuse, Morning Glory, Gold")
 
             fl1, fl2, fl3, fl4 = st.columns(4)
@@ -698,8 +766,10 @@ def main() -> None:
                     st.error("Enter the bait or lure color.")
                 else:
                     dt_full = datetime.combine(c_date, c_time)
+                    saved_photo_path = save_uploaded_photo(photo_file)
                     append_catch_row(
                         {
+                            "catch_id": uuid.uuid4().hex[:10],
                             "timestamp": dt_full.strftime("%Y-%m-%d %H:%M"),
                             "lat": round(float(c_lat), 5),
                             "lon": round(float(c_lon), 5),
@@ -712,6 +782,7 @@ def main() -> None:
                             "pressure_hpa": float(c_press),
                             "cloud_pct": float(c_cloud),
                             "notes": c_notes.strip(),
+                            "photo_path": saved_photo_path,
                         }
                     )
                     st.success("Catch saved. Spot recommendations updated from your log.")
@@ -1099,8 +1170,159 @@ def main() -> None:
         )
 
     if not catch_df.empty:
-        with st.expander(f"Logged catch history ({len(catch_df)} catches)"):
-            st.dataframe(catch_df.sort_values("timestamp", ascending=False), width="stretch", hide_index=True)
+        with st.expander(f"Logged catch history ({len(catch_df)} catches) — View, Edit, or Delete", expanded=False):
+            sorted_catches = catch_df.sort_values("timestamp", ascending=False).reset_index(drop=True)
+            display_cols = [
+                "timestamp",
+                "species",
+                "bait_color",
+                "bait_type",
+                "lat",
+                "lon",
+                "temp_f",
+                "wind_mph",
+                "pressure_hpa",
+                "notes",
+            ]
+            st.dataframe(sorted_catches[display_cols], width="stretch", hide_index=True)
+
+            st.markdown("#### View, Edit, or Delete a Catch")
+            catch_ids = sorted_catches["catch_id"].astype(str).tolist()
+            label_map = {
+                str(r.catch_id): f"{r.timestamp} — {r.species} ({r.bait_color} {r.bait_type}) @ ({r.lat:.4f}, {r.lon:.4f})"
+                for r in sorted_catches.itertuples()
+            }
+            selected_id = st.selectbox(
+                "Select a logged catch",
+                catch_ids,
+                format_func=lambda cid: label_map.get(cid, cid),
+                key="manage_catch_select",
+            )
+            sel_row = sorted_catches[sorted_catches["catch_id"].astype(str) == selected_id].iloc[0]
+
+            view_col, edit_col = st.columns([1, 2])
+            with view_col:
+                st.markdown("**Catch Details**")
+                p_path = str(sel_row["photo_path"]).strip() if pd.notna(sel_row["photo_path"]) else ""
+                if p_path and os.path.exists(p_path):
+                    st.image(p_path, width=260)
+                else:
+                    st.caption("No photo saved for this catch.")
+                st.markdown(
+                    f"- **Date/Time:** {sel_row['timestamp']}\n"
+                    f"- **Species:** {sel_row['species']}\n"
+                    f"- **Lure/Bait:** {sel_row['bait_color']} {sel_row['bait_type']}\n"
+                    f"- **Location:** {float(sel_row['lat']):.5f}, {float(sel_row['lon']):.5f}\n"
+                    f"- **Conditions:** {float(sel_row['temp_f']):.0f}°F, "
+                    f"{float(sel_row['wind_mph']):.0f} mph wind ({float(sel_row['wind_dir_deg']):.0f}°), "
+                    f"{float(sel_row['pressure_hpa']):.0f} hPa, {float(sel_row['cloud_pct']):.0f}% clouds"
+                )
+                if pd.notna(sel_row["notes"]) and str(sel_row["notes"]).strip():
+                    st.caption(f"Notes: {sel_row['notes']}")
+
+                if st.button("Delete this catch", type="secondary", key=f"del_btn_{selected_id}"):
+                    delete_catch_row(selected_id)
+                    st.success("Catch deleted and spot recommendations updated.")
+                    st.rerun()
+
+            with edit_col:
+                st.markdown("**Edit Catch Info**")
+                sel_dt = _parse_catch_dt(sel_row["timestamp"])
+                all_sp = list(SPECIES_DB.keys())
+                cur_sp = str(sel_row["species"])
+                if cur_sp not in all_sp:
+                    all_sp = [cur_sp] + all_sp
+                cur_bt = str(sel_row["bait_type"])
+                bt_opts = BAIT_TYPES if cur_bt in BAIT_TYPES else [cur_bt] + BAIT_TYPES
+
+                with st.form(f"edit_catch_form_{selected_id}"):
+                    ec1, ec2, ec3 = st.columns(3)
+                    e_species = ec1.selectbox("Species", all_sp, index=all_sp.index(cur_sp))
+                    e_bait_type = ec2.selectbox("Bait / lure type", bt_opts, index=bt_opts.index(cur_bt))
+                    e_bait_color = ec3.text_input(
+                        "Bait / lure color",
+                        value="" if pd.isna(sel_row["bait_color"]) else str(sel_row["bait_color"]),
+                    )
+
+                    el1, el2, el3, el4 = st.columns(4)
+                    e_lat = el1.number_input("Lat", value=float(sel_row["lat"]), format="%.5f")
+                    e_lon = el2.number_input("Lon", value=float(sel_row["lon"]), format="%.5f")
+                    e_date = el3.date_input("Date", value=sel_dt.date())
+                    e_time = el4.time_input("Time", value=sel_dt.time().replace(second=0, microsecond=0))
+
+                    ew1, ew2, ew3, ew4, ew5 = st.columns(5)
+                    e_temp = ew1.number_input(
+                        "Temp (°F)",
+                        value=float(sel_row["temp_f"]) if pd.notna(sel_row["temp_f"]) else 70.0,
+                        step=1.0,
+                    )
+                    e_wind = ew2.number_input(
+                        "Wind (mph)",
+                        value=float(sel_row["wind_mph"]) if pd.notna(sel_row["wind_mph"]) else 10.0,
+                        step=1.0,
+                    )
+                    e_wdir = ew3.number_input(
+                        "Wind Dir (°)",
+                        value=float(sel_row["wind_dir_deg"]) if pd.notna(sel_row["wind_dir_deg"]) else 135.0,
+                        step=5.0,
+                    )
+                    e_press = ew4.number_input(
+                        "Pressure (hPa)",
+                        value=float(sel_row["pressure_hpa"]) if pd.notna(sel_row["pressure_hpa"]) else 1015.0,
+                        step=1.0,
+                    )
+                    e_cloud = ew5.number_input(
+                        "Clouds (%)",
+                        value=float(sel_row["cloud_pct"]) if pd.notna(sel_row["cloud_pct"]) else 25.0,
+                        step=5.0,
+                    )
+
+                    e_notes = st.text_input(
+                        "Notes",
+                        value="" if pd.isna(sel_row["notes"]) else str(sel_row["notes"]),
+                    )
+                    e_photo = st.file_uploader(
+                        "Replace photo (optional)",
+                        type=["jpg", "jpeg", "png", "webp"],
+                        key=f"edit_photo_{selected_id}",
+                    )
+
+                    if st.form_submit_button("Save changes", type="primary"):
+                        if not e_bait_color.strip():
+                            st.error("Enter the bait or lure color.")
+                        else:
+                            new_photo_path = (
+                                "" if pd.isna(sel_row["photo_path"]) else str(sel_row["photo_path"]).strip()
+                            )
+                            if e_photo is not None:
+                                if new_photo_path and os.path.exists(new_photo_path):
+                                    try:
+                                        os.remove(new_photo_path)
+                                    except OSError:
+                                        pass
+                                new_photo_path = save_uploaded_photo(e_photo)
+
+                            new_dt = datetime.combine(e_date, e_time)
+                            update_catch_row(
+                                selected_id,
+                                {
+                                    "timestamp": new_dt.strftime("%Y-%m-%d %H:%M"),
+                                    "lat": round(float(e_lat), 5),
+                                    "lon": round(float(e_lon), 5),
+                                    "species": e_species,
+                                    "bait_type": e_bait_type,
+                                    "bait_color": e_bait_color.strip().title(),
+                                    "temp_f": float(e_temp),
+                                    "wind_mph": float(e_wind),
+                                    "wind_dir_deg": float(e_wdir) % 360.0,
+                                    "pressure_hpa": float(e_press),
+                                    "cloud_pct": float(e_cloud),
+                                    "notes": e_notes.strip(),
+                                    "photo_path": new_photo_path,
+                                },
+                            )
+                            st.success("Catch updated.")
+                            st.rerun()
 
     forecast_section(
         profile=profile,
