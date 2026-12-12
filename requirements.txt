@@ -1,7 +1,6 @@
-streamlit>=1.68
-streamlit-folium
-streamlit-js-eval
-folium
+streamlit
+pandas
+numpy
+pydeck
 requests
 Pillow
-pillow-heif
