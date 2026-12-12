@@ -389,7 +389,23 @@ def build_catches_only_map(
         map_lon = float(center_lon)
         zoom = 11
 
-    fmap = folium.Map(location=[map_lat, map_lon], zoom_start=zoom, tiles="OpenStreetMap")
+    fmap = folium.Map(location=[map_lat, map_lon], zoom_start=zoom, tiles=None, max_zoom=20)
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        attr="Imagery &copy; Esri, Maxar, Earthstar Geographics",
+        name="Satellite",
+        max_zoom=20,
+        max_native_zoom=18,
+    ).add_to(fmap)
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+        attr="Labels &copy; Esri",
+        name="Place labels",
+        overlay=True,
+        control=True,
+        max_zoom=20,
+        max_native_zoom=18,
+    ).add_to(fmap)
 
     for row in valid.itertuples():
         c_lat = float(row.lat)
@@ -429,6 +445,7 @@ def build_catches_only_map(
             icon=folium.Icon(color="blue", icon="fish", prefix="fa"),
         ).add_to(fmap)
 
+    folium.LayerControl(collapsed=True).add_to(fmap)
     return fmap
 
 
