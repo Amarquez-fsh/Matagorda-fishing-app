@@ -6,3 +6,12 @@ Pillow
 folium
 streamlit-folium
 streamlit-js-eval
+streamlit>=1.68
+streamlit-folium
+streamlit-js-eval
+folium
+requests
+Pillow
+pandas
+# optional: lets iPhone HEIC photos open
+# pillow-heif
