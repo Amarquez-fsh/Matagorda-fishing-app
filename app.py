@@ -198,6 +198,77 @@ def bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return math.degrees(math.atan2(y, x)) % 360.0
 
 
+def species_panel(
+    name: str,
+    summary: dict[str, Any],
+    learned: list[dict[str, Any]],
+    all_catches: list[dict[str, Any]],
+    zone: dict[str, Any],
+) -> None:
+    """Feeding score, best learned spot and tackle advice for one target species."""
+    profile = SPECIES_DB[name]
+    st.subheader(profile.common_name)
+    st.caption(f"{profile.scientific_name} · {profile.category}")
+    if not summary["zone_ok"]:
+        st.warning(
+            f"{profile.common_name} is mainly a {profile.category.lower()} species, which "
+            f"is a poor match for '{zone['zone']}'. Scores are reduced. Change the water "
+            "type if that is wrong."
+        )
+
+    m1, m2, m3 = st.columns(3)
+    hs = summary["habitat_suitability"]
+    m1.metric("Habitat fit", "Unknown" if hs is None else f"{hs}%")
+    m2.metric("Feeding", f"{summary['feeding_activity']}% ({summary['activity_label']})")
+    m3.metric("Confidence", f"{summary['confidence']}%")
+    st.caption(
+        "Confidence reflects data availability and is capped at 60% until real habitat "
+        "data is added."
+    )
+
+    n_logged = sum(1 for c in all_catches if c["species"] == name)
+    if learned:
+        top = learned[0]
+        st.markdown(
+            f"**Best learned spot:** {top['lat']:.4f}, {top['lon']:.4f} · match "
+            f"**{top['score']}** · {top['n_similar']} of {top['n_catches']} catches there "
+            f"were in conditions like now (confidence {top['confidence']})."
+        )
+        if top["top_baits"]:
+            st.markdown("**Worked in similar conditions:** "
+                        + "; ".join(b for b, _ in top["top_baits"]))
+    elif n_logged:
+        st.info(f"None of your {n_logged} {profile.common_name} catch(es) are in your area. "
+                "Set the location to where you fish (place name or coordinates).")
+    else:
+        st.info(f"No {profile.common_name} catches logged yet. Spot recommendations start "
+                "once you log some; every catch you add makes them better.")
+
+    st.markdown(
+        "**Recommended tackle**" + (" (stained / windy)" if summary["is_stained"] else " (clear)")
+    )
+    t = summary["tackle"]
+    st.markdown(
+        f"- **Lure/bait:** {t['bait_lure']}\n"
+        f"- **Color:** {t['color']}\n"
+        f"- **Size/weight:** {t['size_weight']}\n"
+        f"- **Presentation:** {t['presentation']}"
+    )
+
+    st.markdown("**Why**")
+    for line in summary["why"]:
+        st.markdown(f"- {line}")
+
+    if summary["notes"]:
+        st.markdown("**Context (not part of the score)**")
+        for line in summary["notes"]:
+            st.markdown(f"- {line}")
+
+    st.markdown(f"**Typical forage for this species:** {', '.join(summary['forage'])}")
+    st.caption("Forage is species knowledge, not an observation of bait at this location.")
+    st.markdown(f"**Structure types it favors:** {', '.join(summary['structures'])}")
+
+
 SUMMARY_RADIUS_NM = 5.0   # internal: area used by the condition-based tackle/feeding summary
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 
@@ -242,8 +313,13 @@ def main() -> None:
     species_names = [
         n for n, p in SPECIES_DB.items() if (p.category == "Freshwater") == fresh
     ]
-    species_name = sb.selectbox("Target species", species_names, key="species")
-    profile = SPECIES_DB[species_name]
+    selected = sb.multiselect(
+        "Target species (pick one or more)", species_names, default=species_names[:1],
+        key=f"species_{mode}",  # separate state per mode so switching never keeps invalid picks
+    )
+    if not selected:
+        sb.warning(f"Pick at least one species. Showing {species_names[0]} for now.")
+        selected = species_names[:1]
 
     saltwater_zone = "Bay / Inshore"
     force_salt = False
@@ -571,8 +647,7 @@ def main() -> None:
         key_vars += ["wave_height_m", "ocean_current_kts", "sst_f"]
     completeness = sum(val.get(k) is not None for k in key_vars) / len(key_vars)
 
-    common = dict(
-        profile=profile,
+    base = dict(
         zone_type=zone["zone"],
         temp_f=temp_f,
         wind_mph=val["wind_speed_mph"],
@@ -586,11 +661,25 @@ def main() -> None:
         moon_phase=moon_phase,
         light_window=light_window,
     )
-    spots = generate_all_candidate_spots(
-        center_lat=float(lat), center_lon=float(lon), radius_nm=SUMMARY_RADIUS_NM, **common
-    )
-    # The score above (feeding, tackle, why) is condition-based. Spots come only from YOUR
-    # logged catches: compare today's conditions with the conditions of every past catch.
+    # Feeding score, tackle and "why" are condition-based, one set per target species.
+    summaries: dict[str, dict[str, Any]] = {}
+    for name in selected:
+        common = dict(profile=SPECIES_DB[name], **base)
+        spots = generate_all_candidate_spots(
+            center_lat=float(lat), center_lon=float(lon), radius_nm=SUMMARY_RADIUS_NM, **common
+        )
+        summaries[name] = summarize_species(
+            spots=spots,
+            temp_source=temp_key,
+            clarity_level=clarity_level,
+            data_completeness=completeness,
+            forecast_window="Now (current conditions)",
+            context_notes=trend_notes(trends) if trends else [],
+            **common,
+        )
+
+    # Spots come only from YOUR logged catches: compare today's conditions with the
+    # conditions of every past catch of the selected species.
     all_catches = catchlog.list_catches()
     current_feats = {
         "water_temp_f": temp_f,
@@ -603,27 +692,13 @@ def main() -> None:
         "tide_cycle": tide_cycle,
         "light_window": light_window,
     }
-    species_catches = [c for c in all_catches if c["species"] == species_name]
-    learned = learn.recommend(
-        all_catches, current_feats, species=species_name,
-        center=(float(lat), float(lon)), max_dist_nm=AREA_NM,
-    )
-    summary = summarize_species(
-        spots=spots,
-        temp_source=temp_key,
-        clarity_level=clarity_level,
-        data_completeness=completeness,
-        forecast_window="Now (current conditions)",
-        context_notes=trend_notes(trends) if trends else [],
-        **common,
-    )
-
-    if not summary["zone_ok"]:
-        st.warning(
-            f"{profile.common_name} is mainly a {profile.category.lower()} species, which "
-            f"is a poor match for '{zone['zone']}'. Scores are reduced. Change the water "
-            "type if that is wrong."
-        )
+    here = (float(lat), float(lon))
+    learned = learn.recommend(all_catches, current_feats, species=selected,
+                              center=here, max_dist_nm=AREA_NM)
+    learned_by = {n: learn.recommend(all_catches, current_feats, species=n,
+                                     center=here, max_dist_nm=AREA_NM) for n in selected}
+    st.session_state["target_species"] = list(selected)
+    target_label = ", ".join(selected)
 
     # ---- layout -----------------------------------------------------------
     left, right = st.columns([3, 2])
@@ -636,78 +711,33 @@ def main() -> None:
         )
         st_folium(fmap, height=560, use_container_width=True, returned_objects=[])
         if not all_catches:
-            st.caption("No catches logged yet. Log one on the 'Catch log & learned spots' page "
+            st.caption("No catches logged yet. Open 'Log a catch from a photo' above "
                        "and it appears here as a pin.")
         else:
             st.caption(
                 f"Pins are your {len(all_catches)} logged catch(es); click one for details. "
-                "Circles are learned spots for the target species, sized and colored by how "
+                "Circles are learned spots for your target species, sized and colored by how "
                 "closely today's conditions match the conditions of your past catches there "
                 "(green 60+, orange 30+)."
             )
 
     with right:
-        st.subheader(profile.common_name)
-        st.caption(f"{profile.scientific_name} · {profile.category}")
-
-        m1, m2, m3 = st.columns(3)
-        hs = summary["habitat_suitability"]
-        m1.metric("Habitat fit", "Unknown" if hs is None else f"{hs}%")
-        m2.metric("Feeding", f"{summary['feeding_activity']}% ({summary['activity_label']})")
-        m3.metric("Confidence", f"{summary['confidence']}%")
-        st.caption(
-            "Confidence reflects data availability and is capped at 60% until real habitat "
-            "data is added."
-        )
-
-        if learned:
-            top = learned[0]
-            st.markdown(
-                f"**Best learned spot:** {top['lat']:.4f}, {top['lon']:.4f} · match "
-                f"**{top['score']}** · {top['n_similar']} of {top['n_catches']} catches there "
-                f"were in conditions like now (confidence {top['confidence']})."
-            )
-            if top["top_baits"]:
-                st.markdown("**Worked in similar conditions:** "
-                            + "; ".join(b for b, _ in top["top_baits"]))
-        elif species_catches:
-            st.info(f"None of your {len(species_catches)} {profile.common_name} catch(es) are "
-                    "in your area. Set the location to where you fish (place name or coordinates).")
+        if len(selected) == 1:
+            n = selected[0]
+            species_panel(n, summaries[n], learned_by[n], all_catches, zone)
         else:
-            st.info(f"No {profile.common_name} catches logged yet. Spot recommendations start "
-                    "once you log some; every catch you add makes them better.")
-
-        st.markdown(
-            "**Recommended tackle**" + (" (stained / windy)" if summary["is_stained"] else " (clear)")
-        )
-        t = summary["tackle"]
-        st.markdown(
-            f"- **Lure/bait:** {t['bait_lure']}\n"
-            f"- **Color:** {t['color']}\n"
-            f"- **Size/weight:** {t['size_weight']}\n"
-            f"- **Presentation:** {t['presentation']}"
-        )
-
-        st.markdown("**Why**")
-        for line in summary["why"]:
-            st.markdown(f"- {line}")
-
-        if summary["notes"]:
-            st.markdown("**Context (not part of the score)**")
-            for line in summary["notes"]:
-                st.markdown(f"- {line}")
-
-        st.markdown(f"**Typical forage for this species:** {', '.join(summary['forage'])}")
-        st.caption("Forage is species knowledge, not an observation of bait at this location.")
-        st.markdown(f"**Structure types it favors:** {', '.join(summary['structures'])}")
+            for tab, n in zip(st.tabs(selected), selected):
+                with tab:
+                    species_panel(n, summaries[n], learned_by[n], all_catches, zone)
 
     if learned:
-        st.subheader(f"Learned spots for {profile.common_name}")
+        st.subheader(f"Learned spots for {target_label}")
         st.dataframe(
             [
                 {
                     "Rank": i,
                     "Match": sp["score"],
+                    "Species caught": ", ".join(f"{k} ×{v}" for k, v in sp["species"].items()),
                     "Catches": sp["n_catches"],
                     "In similar conditions": sp["n_similar"],
                     "What worked": "; ".join(b for b, _ in sp["top_baits"]),
@@ -726,8 +756,7 @@ def main() -> None:
 
     render_history_section()
 
-    forecast_section(
-        profile=profile,
+    fargs = dict(
         hourly=hourly,
         lat=float(lat),
         lon=float(lon),
@@ -740,6 +769,13 @@ def main() -> None:
         tz=tz,
         tz_name=tz_name,
     )
+    if len(selected) == 1:
+        forecast_section(profile=SPECIES_DB[selected[0]], **fargs)
+    else:
+        st.subheader("Forecast: best fishing times by species")
+        for tab, n in zip(st.tabs(selected), selected):
+            with tab:
+                forecast_section(profile=SPECIES_DB[n], **fargs)
 
 
 main()
