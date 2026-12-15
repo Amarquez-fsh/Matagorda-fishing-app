@@ -102,8 +102,9 @@ def _log_form() -> None:
     # ---- species ----
     ai = d["ai"] or {}
     names = list(SPECIES_DB) + ["Other"]
+    targets = st.session_state.get("target_species") or [names[0]]
     default_sp = ai.get("species") if ai.get("species") in names else st.session_state.get(
-        "last_species", names[0])
+        "last_species", targets[0])
     if default_sp not in names:
         default_sp = names[0]
     sp = st.selectbox("Species", names, index=names.index(default_sp), key=f"sp_{sid}")
