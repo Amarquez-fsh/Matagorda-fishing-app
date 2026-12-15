@@ -10,13 +10,13 @@ from streamlit_folium import st_folium
 from streamlit_js_eval import get_geolocation
 
 from fishing import catchlog, learn, net
-from fishing.catch_ui import render_catch_page
+from fishing.catch_ui import render_history_section, render_log_section
 from fishing.astro import moon_phase_name, suggest_light_window, suggest_tide_cycle, sun_summary
 from fishing.constants import DEFAULT_LAT, DEFAULT_LON, LIGHT_WINDOWS, MOON_PHASES, TIDE_CYCLES, WEATHER_PROVIDER
 from fishing.forecast import WINDOWS, best_times, hourly_feeding, window_summary
 from fishing.formatting import fmt_duration, fmt_hour, fmt_local, fmt_or_unavail, viewer_tz
 from fishing.geo import calc_nm, cardinal
-from fishing.mapview import build_map
+from fishing.mapview import AREA_NM, build_map
 from fishing.models import Reading
 from fishing.noaa import MAX_MEASURED_TEMP_NM, fetch_noaa, fetch_tide_events
 from fishing.scoring import TEMP_SOURCE_LABEL, generate_all_candidate_spots, summarize_species
@@ -198,6 +198,7 @@ def bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return math.degrees(math.atan2(y, x)) % 360.0
 
 
+SUMMARY_RADIUS_NM = 5.0   # internal: area used by the condition-based tackle/feeding summary
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 
 
@@ -220,13 +221,6 @@ def set_location_from_query(query: str, sb: Any) -> None:
 
 
 def main() -> None:
-    page = st.sidebar.radio(
-        "Page", ["Conditions & forecast", "Catch log & learned spots"], key="page"
-    )
-    if page.startswith("Catch"):
-        render_catch_page()
-        return
-
     net.reset_stale()
     st.title("Saltwater & Freshwater Fishing Intelligence")
     st.caption(
@@ -273,7 +267,6 @@ def main() -> None:
         set_location_from_query(place_query, sb)
     lat = sb.number_input("Latitude", -90.0, 90.0, key="lat", format="%.4f", step=0.01)
     lon = sb.number_input("Longitude", -180.0, 180.0, key="lon", format="%.4f", step=0.01)
-    radius_nm = sb.slider("Search radius (NM)", 0.5, 25.0, 5.0, 0.5, key="radius")
 
     sb.subheader("Water temperature")
     use_wt = sb.checkbox("I know the water temperature", key="use_wt")
@@ -353,6 +346,8 @@ def main() -> None:
     if errors or stale:
         if st.button("Retry data requests", key="retry_data"):
             st.rerun()
+
+    render_log_section()
 
     st.subheader("Current conditions")
     c1, c2, c3, c4 = st.columns(4)
@@ -592,7 +587,7 @@ def main() -> None:
         light_window=light_window,
     )
     spots = generate_all_candidate_spots(
-        center_lat=float(lat), center_lon=float(lon), radius_nm=float(radius_nm), **common
+        center_lat=float(lat), center_lon=float(lon), radius_nm=SUMMARY_RADIUS_NM, **common
     )
     # The score above (feeding, tackle, why) is condition-based. Spots come only from YOUR
     # logged catches: compare today's conditions with the conditions of every past catch.
@@ -611,7 +606,7 @@ def main() -> None:
     species_catches = [c for c in all_catches if c["species"] == species_name]
     learned = learn.recommend(
         all_catches, current_feats, species=species_name,
-        center=(float(lat), float(lon)), max_dist_nm=float(radius_nm),
+        center=(float(lat), float(lon)), max_dist_nm=AREA_NM,
     )
     summary = summarize_species(
         spots=spots,
@@ -636,7 +631,7 @@ def main() -> None:
     with left:
         st.subheader("Map")
         fmap = build_map(
-            lat=float(lat), lon=float(lon), radius_nm=float(radius_nm),
+            lat=float(lat), lon=float(lon),
             catches=all_catches, learned=learned, tz=tz,
         )
         st_folium(fmap, height=560, use_container_width=True, returned_objects=[])
@@ -677,7 +672,7 @@ def main() -> None:
                             + "; ".join(b for b, _ in top["top_baits"]))
         elif species_catches:
             st.info(f"None of your {len(species_catches)} {profile.common_name} catch(es) are "
-                    "inside the search radius. Widen the radius or move the search center.")
+                    "in your area. Set the location to where you fish (place name or coordinates).")
         else:
             st.info(f"No {profile.common_name} catches logged yet. Spot recommendations start "
                     "once you log some; every catch you add makes them better.")
@@ -728,6 +723,8 @@ def main() -> None:
         )
         st.caption("Built only from catches you logged, so it is only as good as your log: "
                    "spots you fish often look better, and spots you never fished are invisible.")
+
+    render_history_section()
 
     forecast_section(
         profile=profile,
