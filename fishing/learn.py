@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterable
 
 from fishing.geo import cardinal
 
@@ -112,16 +112,17 @@ def recommend(
     catches: list[dict[str, Any]],
     current: dict[str, Any],
     *,
-    species: str | None = None,
+    species: str | Iterable[str] | None = None,
     center: tuple[float, float] | None = None,
     max_dist_nm: float | None = None,
     cluster_nm: float = 0.3,
     half_life_days: float = 730.0,
 ) -> list[dict[str, Any]]:
     now = datetime.now(timezone.utc)
+    wanted = None if species is None else {species} if isinstance(species, str) else set(species)
     pool = [
         c for c in catches
-        if (species is None or c["species"] == species)
+        if (wanted is None or c["species"] in wanted)
         and (center is None or max_dist_nm is None
              or _hav_nm(center[0], center[1], c["lat"], c["lon"]) <= max_dist_nm)
     ]
