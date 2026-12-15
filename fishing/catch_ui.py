@@ -1,14 +1,12 @@
-"""Streamlit page: log a catch from a photo, see learned spots, browse and edit history."""
+"""Catch log pieces for the main page: log a catch from a photo, browse/edit/back up history.
+Learned spots are drawn on the main page map (see app.py and learn.py)."""
 from __future__ import annotations
 
 import hashlib
-import html
 from datetime import datetime, timezone
 from typing import Any
 
-import folium
 import streamlit as st
-from streamlit_folium import st_folium
 from streamlit_js_eval import get_geolocation
 
 from fishing import catchlog, learn, photo
@@ -45,8 +43,9 @@ def _snap(lat: float, lon: float, when: datetime, wt: float | None, salt: bool) 
 
 
 def _build_draft(raw: bytes | None) -> dict[str, Any]:
-    last = st.session_state.get("last_loc", (DEFAULT_LAT, DEFAULT_LON))
-    d: dict[str, Any] = {"lat": last[0], "lon": last[1], "loc_src": "last used / default location",
+    last = st.session_state.get("last_loc") or (
+        st.session_state.get("lat", DEFAULT_LAT), st.session_state.get("lon", DEFAULT_LON))
+    d: dict[str, Any] = {"lat": last[0], "lon": last[1], "loc_src": "last catch / current search location",
                          "when_utc": datetime.now(timezone.utc), "time_src": "now",
                          "ai": None, "jpeg": None, "error": None}
     if raw is None:
@@ -75,7 +74,7 @@ def _forget_widgets(sid: str) -> None:
         del st.session_state[k]
 
 
-def _log_tab() -> None:
+def _log_form() -> None:
     tz, tz_name = viewer_tz()
     n = st.session_state.get("up_n", 0)
     up = st.file_uploader("Photo of your catch", type=["jpg", "jpeg", "png", "webp", "heic"],
@@ -202,79 +201,10 @@ def _log_tab() -> None:
         st.rerun()
 
 
-def _rec_tab() -> None:
+def _history() -> None:
     catches = catchlog.list_catches()
-    if not catches:
-        st.info("No catches logged yet. Log a few and spots will start to show up here.")
-        return
-    tz, _ = viewer_tz()
-    species_opts = ["Any"] + sorted({c["species"] for c in catches})
-    c1, c2, c3 = st.columns([2, 2, 3])
-    sp = c1.selectbox("Species", species_opts, key="rec_sp")
-    radius = c2.slider("Only spots within (NM)", 5, 300, 50, key="rec_rad")
-    last = catches[0]
-    c3.caption(f"Searching around your most recent catch ({last['lat']:.3f}, {last['lon']:.3f}).")
-    clat, clon = last["lat"], last["lon"]
-
-    pool = [c for c in catches if sp == "Any" or c["species"] == sp]
-    salt = any(c["water_type"] == "Saltwater" for c in pool)
-    hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    with st.spinner("Checking current conditions..."):
-        now_snap = _snap(round(clat, 2), round(clon, 2), hour, None, salt)
-    if any(e.startswith(("weather", "astro")) for e in now_snap["errors"]):
-        st.warning("Current conditions could not be loaded, so spots cannot be compared "
-                   "with today. Reload to retry.")
-        return
-    cur = now_snap["features"]
-    st.markdown(f"**Conditions now:** {learn.describe(cur)}")
-
-    recs = learn.recommend(catches, cur, species=None if sp == "Any" else sp,
-                           center=(clat, clon), max_dist_nm=float(radius))
-    if not recs:
-        st.info("No logged catches in that area.")
-        return
-
-    fmap = folium.Map(location=[clat, clon], zoom_start=10)
-    for i, r in enumerate(recs, start=1):
-        color = "green" if r["score"] >= 60 else "orange" if r["score"] >= 30 else "gray"
-        baits = ", ".join(b for b, _ in r["top_baits"]) or "no bait logged"
-        folium.CircleMarker(
-            [r["lat"], r["lon"]], radius=7 + r["score"] / 10, color=color, fill=True,
-            fill_opacity=0.6,
-            tooltip=f"#{i} score {r['score']} ({r['n_catches']} catches)",
-            popup=folium.Popup(f"<b>#{i}: score {r['score']}</b><br>{r['n_similar']} of "
-                               f"{r['n_catches']} catches in similar conditions<br>"
-                               f"Baits: {html.escape(baits)}", max_width=260),
-        ).add_to(fmap)
-    if len(recs) > 1:
-        fmap.fit_bounds([[r["lat"], r["lon"]] for r in recs])
-    st_folium(fmap, height=460, use_container_width=True, returned_objects=[])
-
-    st.caption("Score = how many of your past catches here happened in conditions like right now "
-               "(green 60+, orange 30+). It is based only on what you have logged, so spots you "
-               "fish more often look better, and unfished spots are invisible.")
-    for i, r in enumerate(recs[:5], start=1):
-        bc = r["best_catch"]
-        with st.expander(f"#{i}  score {r['score']}  ·  {r['n_catches']} catches, "
-                         f"{r['n_similar']} in similar conditions  ·  confidence {r['confidence']}",
-                         expanded=(i == 1)):
-            st.write(f"Location: {r['lat']:.4f}, {r['lon']:.4f}. Species caught: "
-                     + ", ".join(f"{k} ×{v}" for k, v in r["species"].items()))
-            if r["why"]:
-                st.markdown(f"**Closest past catch** ({bc['caught_dt'].astimezone(tz):%b %d, %Y}, "
-                            f"match {r['best_similarity']:.0%}):")
-                for line in r["why"]:
-                    st.markdown(f"- {line}")
-            else:
-                st.write("No past catch here matches today's conditions closely.")
-            if r["top_baits"]:
-                st.markdown("**What worked in similar conditions:** "
-                            + "; ".join(b for b, _ in r["top_baits"]))
-
-
-def _hist_tab() -> None:
-    catches = catchlog.list_catches()
-    with st.expander("Backup and restore"):
+    if True:  # (nested expanders are not allowed, so this is a plain section)
+        st.markdown("**Backup and restore**")
         st.download_button("Download backup (CSV)", catchlog.export_csv(),
                            file_name="catches_backup.csv", mime="text/csv",
                            disabled=not catches, key="bk_dl")
@@ -347,14 +277,19 @@ def _hist_tab() -> None:
             st.rerun()
 
 
-def render_catch_page() -> None:
-    st.title("Catch Log & Learned Spots")
+def render_log_section() -> None:
+    """Catch logging on the main page: one expander, photo fills in the rest."""
     if msg := st.session_state.pop("saved_msg", None):
         st.success(msg)
-    t_log, t_rec, t_hist = st.tabs(["Log a catch", "Recommended spots", "Catch history"])
-    with t_log:
-        _log_tab()
-    with t_rec:
-        _rec_tab()
-    with t_hist:
-        _hist_tab()
+    with st.expander("Log a catch from a photo (location, time, weather and tide fill in "
+                     "automatically)", expanded=False):
+        _log_form()
+
+
+def render_history_section() -> None:
+    """Catch history: view, edit, delete, back up. Shown even when empty so a backup can
+    be restored."""
+    n = len(catchlog.list_catches())
+    with st.expander(f"Logged catch history ({n} catches): view, edit, delete, backup",
+                     expanded=False):
+        _history()
