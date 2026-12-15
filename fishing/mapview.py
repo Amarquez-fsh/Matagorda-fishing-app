@@ -7,7 +7,9 @@ from typing import Any
 
 import folium
 
-from fishing.geo import cardinal
+from fishing.geo import calc_nm, cardinal
+
+AREA_NM = 50.0   # "general area": catches this close count as being in your area
 
 
 def _cond_line(c: dict[str, Any]) -> str:
@@ -27,13 +29,11 @@ def build_map(
     *,
     lat: float,
     lon: float,
-    radius_nm: float,
     catches: list[dict[str, Any]],
     learned: list[dict[str, Any]],
     tz: Any = None,
 ) -> folium.Map:
-    zoom = 13 if radius_nm <= 2 else 12 if radius_nm <= 5 else 11 if radius_nm <= 10 else 10
-    m = folium.Map(location=[lat, lon], zoom_start=zoom, tiles=None, control_scale=True)
+    m = folium.Map(location=[lat, lon], zoom_start=11, tiles=None, control_scale=True)
     folium.TileLayer("OpenStreetMap", name="Street map").add_to(m)
     folium.TileLayer(
         tiles=("https://server.arcgisonline.com/ArcGIS/rest/services/"
@@ -42,10 +42,8 @@ def build_map(
         name="Satellite",
     ).add_to(m)
 
-    folium.Marker([lat, lon], tooltip="Search center",
+    folium.Marker([lat, lon], tooltip="Your area",
                   icon=folium.Icon(color="blue", icon="anchor", prefix="fa")).add_to(m)
-    folium.Circle([lat, lon], radius=radius_nm * 1852.0, color="#3b82f6", weight=1, fill=False,
-                  tooltip=f"{radius_nm:g} NM search radius").add_to(m)
 
     catch_layer = folium.FeatureGroup(name="Your logged catches").add_to(m)
     for c in catches:
@@ -79,6 +77,11 @@ def build_map(
                 f"<b>#{i}: match {r['score']}</b><br>{r['n_similar']} of {r['n_catches']} catches "
                 f"in conditions like now<br>Baits: {html.escape(baits)}", max_width=260),
         ).add_to(spot_layer)
+
+    # frame your area plus whatever catches are around it
+    near = [[c["lat"], c["lon"]] for c in catches if calc_nm(lat, lon, c["lat"], c["lon"]) <= AREA_NM]
+    if near:
+        m.fit_bounds([[lat, lon], *near], max_zoom=13, padding=(30, 30))
 
     folium.LayerControl(collapsed=False).add_to(m)
     return m
