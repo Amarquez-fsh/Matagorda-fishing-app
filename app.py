@@ -1,27 +1,22 @@
 """Streamlit UI for the fishing intelligence prototype. Run: streamlit run app.py"""
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
 import math
-import os
+from datetime import datetime, timezone
 from typing import Any
-import uuid
 
-from PIL import ExifTags, Image
-import folium
-import numpy as np
-import pandas as pd
-import requests
 import streamlit as st
 from streamlit_folium import st_folium
 from streamlit_js_eval import get_geolocation
 
-from fishing import net
+from fishing import catchlog, learn, net
+from fishing.catch_ui import render_catch_page
 from fishing.astro import moon_phase_name, suggest_light_window, suggest_tide_cycle, sun_summary
 from fishing.constants import DEFAULT_LAT, DEFAULT_LON, LIGHT_WINDOWS, MOON_PHASES, TIDE_CYCLES, WEATHER_PROVIDER
 from fishing.forecast import WINDOWS, best_times, hourly_feeding, window_summary
 from fishing.formatting import fmt_duration, fmt_hour, fmt_local, fmt_or_unavail, viewer_tz
-from fishing.geo import cardinal, norm_deg
+from fishing.geo import calc_nm, cardinal
+from fishing.mapview import build_map
 from fishing.models import Reading
 from fishing.noaa import MAX_MEASURED_TEMP_NM, fetch_noaa, fetch_tide_events
 from fishing.scoring import TEMP_SOURCE_LABEL, generate_all_candidate_spots, summarize_species
@@ -34,419 +29,6 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
-
-DATA_DIR = "data"
-PHOTO_DIR = os.path.join(DATA_DIR, "photos")
-CATCH_CSV = os.path.join(DATA_DIR, "catches.csv")
-CATCH_COLS = [
-    "catch_id",
-    "timestamp",
-    "lat",
-    "lon",
-    "species",
-    "bait_type",
-    "bait_color",
-    "temp_f",
-    "wind_mph",
-    "wind_dir_deg",
-    "pressure_hpa",
-    "cloud_pct",
-    "notes",
-    "photo_path",
-]
-
-BAIT_TYPES = [
-    "Paddle tail",
-    "Soft plastic jerkbait",
-    "Topwater plug",
-    "Spoon",
-    "Popping cork + shrimp",
-    "Live shrimp",
-    "Live baitfish",
-    "Cut bait",
-    "Crankbait / spinnerbait",
-    "Other",
-]
-
-
-def ensure_catch_store() -> None:
-    os.makedirs(DATA_DIR, exist_ok=True)
-    os.makedirs(PHOTO_DIR, exist_ok=True)
-    if not os.path.exists(CATCH_CSV):
-        pd.DataFrame(columns=CATCH_COLS).to_csv(CATCH_CSV, index=False)
-
-
-def load_catch_log() -> pd.DataFrame:
-    ensure_catch_store()
-    df = pd.read_csv(CATCH_CSV)
-    changed = False
-    for col in CATCH_COLS:
-        if col not in df.columns:
-            df[col] = "" if col in ("catch_id", "photo_path", "notes") else np.nan
-            changed = True
-    if not df.empty:
-        missing_ids = df["catch_id"].isna() | (df["catch_id"].astype(str).str.strip() == "")
-        if missing_ids.any():
-            df.loc[missing_ids, "catch_id"] = [uuid.uuid4().hex[:10] for _ in range(int(missing_ids.sum()))]
-            changed = True
-    df = df[CATCH_COLS]
-    if changed:
-        df.to_csv(CATCH_CSV, index=False)
-    return df
-
-
-def save_uploaded_photo(uploaded: Any) -> str:
-    if uploaded is None:
-        return ""
-    ensure_catch_store()
-    uploaded.seek(0)
-    ext = os.path.splitext(str(uploaded.name))[1].lower()
-    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
-        ext = ".jpg"
-    fname = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}{ext}"
-    fpath = os.path.join(PHOTO_DIR, fname)
-    with open(fpath, "wb") as f:
-        f.write(uploaded.read())
-    return fpath
-
-
-def append_catch_row(row: dict[str, Any]) -> None:
-    df = load_catch_log()
-    updated = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
-    updated.to_csv(CATCH_CSV, index=False)
-
-
-def update_catch_row(catch_id: str, updated_fields: dict[str, Any]) -> None:
-    df = load_catch_log()
-    mask = df["catch_id"].astype(str) == str(catch_id)
-    if mask.any():
-        for k, v in updated_fields.items():
-            if k in df.columns:
-                df.loc[mask, k] = v
-        df.to_csv(CATCH_CSV, index=False)
-
-
-def delete_catch_row(catch_id: str) -> None:
-    df = load_catch_log()
-    mask = df["catch_id"].astype(str) == str(catch_id)
-    if mask.any():
-        for p in df.loc[mask, "photo_path"].dropna():
-            p_str = str(p).strip()
-            if p_str and os.path.exists(p_str):
-                try:
-                    os.remove(p_str)
-                except OSError:
-                    pass
-        df = df[~mask].reset_index(drop=True)
-        df.to_csv(CATCH_CSV, index=False)
-
-
-def _exif_to_deg(vals: Any) -> float:
-    d = float(vals[0])
-    m = float(vals[1])
-    s = float(vals[2])
-    return d + (m / 60.0) + (s / 3600.0)
-
-
-def extract_photo_meta(uploaded: Any) -> tuple[float | None, float | None, datetime | None]:
-    lat: float | None = None
-    lon: float | None = None
-    dt: datetime | None = None
-    try:
-        uploaded.seek(0)
-        img = Image.open(uploaded)
-        raw_exif = img._getexif()
-        if not raw_exif:
-            return None, None, None
-        tags = {ExifTags.TAGS.get(k, k): v for k, v in raw_exif.items()}
-        dt_str = tags.get("DateTimeOriginal") or tags.get("DateTime")
-        if dt_str:
-            try:
-                dt = datetime.strptime(str(dt_str), "%Y:%m:%d %H:%M:%S")
-            except ValueError:
-                dt = None
-        gps_raw = tags.get("GPSInfo")
-        if isinstance(gps_raw, dict):
-            gps = {ExifTags.GPSTAGS.get(k, k): v for k, v in gps_raw.items()}
-            if all(k in gps for k in ("GPSLatitude", "GPSLatitudeRef", "GPSLongitude", "GPSLongitudeRef")):
-                lat = _exif_to_deg(gps["GPSLatitude"])
-                if str(gps["GPSLatitudeRef"]).upper() != "N":
-                    lat = -lat
-                lon = _exif_to_deg(gps["GPSLongitude"])
-                if str(gps["GPSLongitudeRef"]).upper() != "E":
-                    lon = -lon
-    except Exception:
-        return None, None, None
-    return lat, lon, dt
-
-
-def fetch_photo_weather(lat: float, lon: float, dt: datetime | None) -> dict[str, float]:
-    fallback = {
-        "temp_f": 70.0,
-        "wind_mph": 10.0,
-        "wind_dir_deg": 135.0,
-        "pressure_hpa": 1015.0,
-        "cloud_pct": 25.0,
-    }
-    try:
-        if dt is None:
-            url = (
-                "https://api.open-meteo.com/v1/forecast"
-                f"?latitude={lat}&longitude={lon}"
-                "&current=temperature_2m,wind_speed_10m,wind_direction_10m,surface_pressure,cloud_cover"
-                "&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto"
-            )
-            data = requests.get(url, timeout=8).json().get("current") or {}
-            return {
-                "temp_f": float(data.get("temperature_2m", fallback["temp_f"])),
-                "wind_mph": float(data.get("wind_speed_10m", fallback["wind_mph"])),
-                "wind_dir_deg": float(data.get("wind_direction_10m", fallback["wind_dir_deg"])),
-                "pressure_hpa": float(data.get("surface_pressure", fallback["pressure_hpa"])),
-                "cloud_pct": float(data.get("cloud_cover", fallback["cloud_pct"])),
-            }
-
-        day_str = dt.strftime("%Y-%m-%d")
-        hr_idx = max(0, min(23, dt.hour))
-        days_ago = (date.today() - dt.date()).days
-        base = (
-            "https://archive-api.open-meteo.com/v1/archive"
-            if days_ago > 5
-            else "https://api.open-meteo.com/v1/forecast"
-        )
-        url = (
-            f"{base}?latitude={lat}&longitude={lon}&start_date={day_str}&end_date={day_str}"
-            "&hourly=temperature_2m,wind_speed_10m,wind_direction_10m,surface_pressure,cloud_cover"
-            "&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto"
-        )
-        hourly = requests.get(url, timeout=8).json().get("hourly") or {}
-        return {
-            "temp_f": float(hourly["temperature_2m"][hr_idx]),
-            "wind_mph": float(hourly["wind_speed_10m"][hr_idx]),
-            "wind_dir_deg": float(hourly["wind_direction_10m"][hr_idx]),
-            "pressure_hpa": float(hourly["surface_pressure"][hr_idx]),
-            "cloud_pct": float(hourly["cloud_cover"][hr_idx]),
-        }
-    except Exception:
-        return fallback
-
-
-def _haversine_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    r_nm = 3440.065
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
-    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
-    return 2.0 * r_nm * math.asin(min(1.0, math.sqrt(a)))
-
-
-def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dl = math.radians(lon2 - lon1)
-    y = math.sin(dl) * math.cos(p2)
-    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
-    return norm_deg(math.degrees(math.atan2(y, x)))
-
-
-def score_catches_for_conditions(
-    df: pd.DataFrame,
-    *,
-    center_lat: float,
-    center_lon: float,
-    radius_nm: float,
-    species_name: str,
-    target_temp_f: float | None,
-    target_wind_mph: float | None,
-    target_wind_dir: float | None,
-    target_pressure_hpa: float | None,
-    target_cloud_pct: float | None,
-) -> list[dict[str, Any]]:
-    if df.empty:
-        return []
-
-    work = df.copy()
-    work["lat"] = pd.to_numeric(work["lat"], errors="coerce")
-    work["lon"] = pd.to_numeric(work["lon"], errors="coerce")
-    work = work.dropna(subset=["lat", "lon"])
-    if work.empty:
-        return []
-
-    work["dist_nm"] = [
-        _haversine_nm(center_lat, center_lon, float(r.lat), float(r.lon))
-        for r in work.itertuples()
-    ]
-    in_area = work[work["dist_nm"] <= max(radius_nm * 1.5, 15.0)].copy()
-    if in_area.empty:
-        in_area = work.copy()
-
-    same_species = in_area[in_area["species"].astype(str).str.lower() == species_name.lower()]
-    pool = same_species if not same_species.empty else in_area
-
-    scores: list[float] = []
-    for row in pool.itertuples():
-        penalties: list[tuple[float, float]] = []
-
-        if target_temp_f is not None and pd.notna(row.temp_f):
-            penalties.append((0.32, min(1.5, abs(float(row.temp_f) - target_temp_f) / 20.0)))
-        if target_wind_mph is not None and pd.notna(row.wind_mph):
-            penalties.append((0.30, min(1.5, abs(float(row.wind_mph) - target_wind_mph) / 12.0)))
-        if target_wind_dir is not None and pd.notna(row.wind_dir_deg):
-            ang_diff = math.cos(math.radians(float(row.wind_dir_deg) - target_wind_dir))
-            penalties.append((0.18, (1.0 - ang_diff) / 2.0))
-        if target_pressure_hpa is not None and pd.notna(row.pressure_hpa):
-            penalties.append((0.12, min(1.5, abs(float(row.pressure_hpa) - target_pressure_hpa) / 12.0)))
-        if target_cloud_pct is not None and pd.notna(row.cloud_pct):
-            penalties.append((0.08, min(1.5, abs(float(row.cloud_pct) - target_cloud_pct) / 100.0)))
-
-        if penalties:
-            w_sum = sum(w for w, _ in penalties)
-            dist = sum(w * d for w, d in penalties) / w_sum
-            sim = 100.0 * math.exp(-1.4 * dist)
-        else:
-            sim = 75.0
-
-        species_bonus = 6.0 if str(row.species).lower() == species_name.lower() else 0.0
-        scores.append(round(min(99.5, max(5.0, sim + species_bonus)), 1))
-
-    pool = pool.copy()
-    pool["match_score"] = scores
-    pool["spot_lat"] = pool["lat"].round(3)
-    pool["spot_lon"] = pool["lon"].round(3)
-
-    spots: list[dict[str, Any]] = []
-    for (slat, slon), grp in pool.groupby(["spot_lat", "spot_lon"]):
-        avg_m = float(grp["match_score"].mean())
-        max_m = float(grp["match_score"].max())
-        cnt = int(len(grp))
-        final_score = round(min(99.9, 0.6 * max_m + 0.4 * avg_m + min(cnt * 2.0, 12.0)), 1)
-
-        best_row = grp.sort_values("match_score", ascending=False).iloc[0]
-        lure_counts = grp.groupby(["bait_color", "bait_type"]).size()
-        top_color, top_bait = lure_counts.idxmax()
-        top_sp = str(grp["species"].mode().iloc[0])
-
-        mean_lat = float(grp["lat"].mean())
-        mean_lon = float(grp["lon"].mean())
-        d_nm = _haversine_nm(center_lat, center_lon, mean_lat, mean_lon)
-        brg = _bearing_deg(center_lat, center_lon, mean_lat, mean_lon)
-
-        w_desc = []
-        if pd.notna(best_row["temp_f"]):
-            w_desc.append(f"{float(best_row['temp_f']):.0f}°F")
-        if pd.notna(best_row["wind_mph"]):
-            w_dir_txt = cardinal(float(best_row["wind_dir_deg"])) if pd.notna(best_row["wind_dir_deg"]) else ""
-            w_desc.append(f"{float(best_row['wind_mph']):.0f} mph {w_dir_txt}".strip())
-
-        cond_txt = ", ".join(w_desc) if w_desc else "Logged catch conditions"
-        lure_txt = f"{top_color} {top_bait}".strip()
-        note_txt = str(best_row["notes"] if pd.notna(best_row["notes"]) else "")
-        reason_txt = (
-            f"{top_sp} ({cnt} catch{'es' if cnt != 1 else ''}) · {final_score}% match · "
-            f"Lure: {lure_txt} · Cond: {cond_txt}"
-            + (f" · {note_txt}" if note_txt else "")
-        )
-
-        spots.append(
-            {
-                "lat": round(mean_lat, 4),
-                "lon": round(mean_lon, 4),
-                "score": final_score,
-                "catches": cnt,
-                "species": top_sp,
-                "lure": lure_txt,
-                "structure": f"Logged catch spot ({top_sp} · {lure_txt})",
-                "depth_ft": "Logged",
-                "dist_nm": round(d_nm, 1),
-                "cardinal": cardinal(brg),
-                "cond_summary": cond_txt,
-                "notes": note_txt,
-                "reason": reason_txt,
-            }
-        )
-
-    spots.sort(key=lambda s: s["score"], reverse=True)
-    return spots
-
-
-def build_catches_only_map(
-    df: pd.DataFrame,
-    *,
-    center_lat: float,
-    center_lon: float,
-) -> folium.Map:
-    valid = df.copy()
-    if not valid.empty:
-        valid["lat"] = pd.to_numeric(valid["lat"], errors="coerce")
-        valid["lon"] = pd.to_numeric(valid["lon"], errors="coerce")
-        valid = valid.dropna(subset=["lat", "lon"])
-
-    if not valid.empty:
-        latest = valid.iloc[-1]
-        map_lat = float(latest["lat"])
-        map_lon = float(latest["lon"])
-        zoom = 12
-    else:
-        map_lat = float(center_lat)
-        map_lon = float(center_lon)
-        zoom = 11
-
-    fmap = folium.Map(location=[map_lat, map_lon], zoom_start=zoom, tiles=None, max_zoom=20)
-    folium.TileLayer(
-        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        attr="Imagery &copy; Esri, Maxar, Earthstar Geographics",
-        name="Satellite",
-        max_zoom=20,
-        max_native_zoom=18,
-    ).add_to(fmap)
-    folium.TileLayer(
-        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
-        attr="Labels &copy; Esri",
-        name="Place labels",
-        overlay=True,
-        control=True,
-        max_zoom=20,
-        max_native_zoom=18,
-    ).add_to(fmap)
-
-    for row in valid.itertuples():
-        c_lat = float(row.lat)
-        c_lon = float(row.lon)
-        sp = str(row.species) if pd.notna(row.species) else "Catch"
-        b_color = str(row.bait_color).strip() if pd.notna(row.bait_color) else ""
-        b_type = str(row.bait_type).strip() if pd.notna(row.bait_type) else ""
-        lure = f"{b_color} {b_type}".strip()
-        ts = str(row.timestamp) if pd.notna(row.timestamp) else ""
-
-        cond_parts = []
-        if pd.notna(row.temp_f):
-            cond_parts.append(f"{float(row.temp_f):.0f}°F")
-        if pd.notna(row.wind_mph):
-            wdir = cardinal(float(row.wind_dir_deg)) if pd.notna(row.wind_dir_deg) else ""
-            cond_parts.append(f"{float(row.wind_mph):.0f} mph {wdir}".strip())
-        if pd.notna(row.pressure_hpa):
-            cond_parts.append(f"{float(row.pressure_hpa):.0f} hPa")
-        cond_str = ", ".join(cond_parts)
-
-        note_str = str(row.notes).strip() if pd.notna(row.notes) else ""
-        popup_lines = [f"<b>{sp}</b>"]
-        if ts:
-            popup_lines.append(f"Time: {ts}")
-        if lure:
-            popup_lines.append(f"Lure/Bait: {lure}")
-        if cond_str:
-            popup_lines.append(f"Weather: {cond_str}")
-        popup_lines.append(f"Coords: {c_lat:.5f}, {c_lon:.5f}")
-        if note_str:
-            popup_lines.append(f"Notes: {note_str}")
-
-        folium.Marker(
-            location=[c_lat, c_lon],
-            tooltip=f"{sp} — {lure}" if lure else sp,
-            popup=folium.Popup("<br>".join(popup_lines), max_width=300),
-            icon=folium.Icon(color="blue", icon="fish", prefix="fa"),
-        ).add_to(fmap)
-
-    folium.LayerControl(collapsed=True).add_to(fmap)
-    return fmap
 
 
 def data_quality_rows(
@@ -609,50 +191,54 @@ def forecast_section(
     )
 
 
-def _parse_catch_dt(ts_val: Any) -> datetime:
-    try:
-        return datetime.strptime(str(ts_val).strip(), "%Y-%m-%d %H:%M")
-    except Exception:
-        return datetime.now()
+def bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2, dl = math.radians(lat1), math.radians(lat2), math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return math.degrees(math.atan2(y, x)) % 360.0
 
 
-def _poll_live_gps() -> tuple[float | None, float | None]:
+GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
+
+
+def set_location_from_query(query: str, sb: Any) -> None:
+    """Look a place name up with Open-Meteo geocoding and move the search center there."""
     try:
-        loc = get_geolocation(component_key="auto_live_gps")
-        coords = (loc or {}).get("coords") if isinstance(loc, dict) else None
-        if coords and "latitude" in coords and "longitude" in coords:
-            glat = float(coords["latitude"])
-            glon = float(coords["longitude"])
-            st.session_state["live_gps_lat"] = glat
-            st.session_state["live_gps_lon"] = glon
-            if not st.session_state.get("gps_initialized"):
-                st.session_state["lat"] = glat
-                st.session_state["lon"] = glon
-                st.session_state["gps_initialized"] = True
-            return glat, glon
-    except Exception:
-        pass
-    saved_lat = st.session_state.get("live_gps_lat")
-    saved_lon = st.session_state.get("live_gps_lon")
-    if saved_lat is not None and saved_lon is not None:
-        return float(saved_lat), float(saved_lon)
-    return None, None
+        j = net.get_json(GEOCODE_URL, tuple(sorted({
+            "name": query.strip(), "count": "5", "language": "en", "format": "json"}.items())))
+        results = j.get("results") or []
+        if not results:
+            sb.warning("No matching city, port, or area found.")
+            return
+        best = results[0]
+        st.session_state["lat"] = float(best["latitude"])
+        st.session_state["lon"] = float(best["longitude"])
+        where = best.get("name", "") + (f", {best['admin1']}" if best.get("admin1") else "")
+        sb.success(f"Set to {where} ({best['latitude']:.4f}, {best['longitude']:.4f})")
+    except Exception as e:
+        sb.warning(f"Location lookup failed: {net.short_err(e)}")
 
 
 def main() -> None:
+    page = st.sidebar.radio(
+        "Page", ["Conditions & forecast", "Catch log & learned spots"], key="page"
+    )
+    if page.startswith("Catch"):
+        render_catch_page()
+        return
+
+    net.reset_stale()
     st.title("Saltwater & Freshwater Fishing Intelligence")
     st.caption(
-        "Logged catch spot matcher + live weather/NOAA conditions. Weather and ocean model "
-        "values come from Open-Meteo; tides and station water temperatures come from NOAA."
+        "Prototype. Weather and ocean model values come from Open-Meteo. Tides, buoy "
+        "readings and station water temperatures come from NOAA. Spot locations are "
+        "condition-scored search zones, not surveyed fish locations or habitat."
     )
 
     if "lat" not in st.session_state:
         st.session_state["lat"] = DEFAULT_LAT
     if "lon" not in st.session_state:
         st.session_state["lon"] = DEFAULT_LON
-
-    live_lat, live_lon = _poll_live_gps()
-    catch_df = load_catch_log()
 
     sb = st.sidebar
     sb.header("Setup")
@@ -672,43 +258,19 @@ def main() -> None:
         force_salt = sb.checkbox("Treat as saltwater anyway", key="force_salt")
 
     sb.subheader("Location")
-    if live_lat is not None and live_lon is not None:
-        sb.success(f"Live GPS active: {live_lat:.5f}, {live_lon:.5f}")
-    else:
-        sb.info("Allow browser location access to auto-track your live GPS.")
-
+    if sb.checkbox("Use my GPS location", key="use_gps"):
+        loc = get_geolocation()
+        coords = (loc or {}).get("coords") if isinstance(loc, dict) else None
+        if coords and "latitude" in coords and "longitude" in coords:
+            st.session_state["lat"] = float(coords["latitude"])
+            st.session_state["lon"] = float(coords["longitude"])
+        else:
+            sb.info("Waiting for browser location permission...")
     place_query = sb.text_input(
-        "City, port, or area",
-        placeholder="e.g. Matagorda, Port Aransas, Galveston",
-        key="place_query",
+        "City, port, or area", placeholder="e.g. Matagorda, Port Aransas", key="place_query"
     )
     if sb.button("Set location", key="set_location") and place_query.strip():
-        try:
-            resp = requests.get(
-                "https://geocoding-api.open-meteo.com/v1/search",
-                params={
-                    "name": place_query.strip(),
-                    "count": 5,
-                    "language": "en",
-                    "format": "json",
-                },
-                timeout=10,
-            )
-            resp.raise_for_status()
-            results = (resp.json() or {}).get("results") or []
-            if results:
-                best = results[0]
-                st.session_state["lat"] = float(best["latitude"])
-                st.session_state["lon"] = float(best["longitude"])
-                sb.success(
-                    f"Set to {best.get('name')}"
-                    + (f", {best.get('admin1')}" if best.get("admin1") else "")
-                    + f" ({best['latitude']:.4f}, {best['longitude']:.4f})"
-                )
-            else:
-                sb.warning("No matching city, port, or area found.")
-        except Exception as e:
-            sb.warning(f"Location lookup failed: {net.short_err(e)}")
+        set_location_from_query(place_query, sb)
     lat = sb.number_input("Latitude", -90.0, 90.0, key="lat", format="%.4f", step=0.01)
     lon = sb.number_input("Longitude", -180.0, 180.0, key="lon", format="%.4f", step=0.01)
     radius_nm = sb.slider("Search radius (NM)", 0.5, 25.0, 5.0, 0.5, key="radius")
@@ -752,31 +314,7 @@ def main() -> None:
         "the manual boxes are used only in Manual mode or if Auto is unavailable."
     )
 
-    sb.subheader("Catch Log Backup")
-    export_cols = [c for c in CATCH_COLS if c != "photo_path"]
-    sb.download_button(
-        label="Download catches.csv",
-        data=catch_df[export_cols].to_csv(index=False).encode("utf-8"),
-        file_name="catches.csv",
-        mime="text/csv",
-        key="dl_catches_csv",
-    )
-    restore_file = sb.file_uploader("Restore / merge catches.csv", type=["csv"], key="ul_catches_csv")
-    if restore_file is not None:
-        incoming = pd.read_csv(restore_file)
-        for col in CATCH_COLS:
-            if col not in incoming.columns:
-                incoming[col] = "" if col in ("catch_id", "photo_path", "notes") else np.nan
-        missing_inc = incoming["catch_id"].isna() | (incoming["catch_id"].astype(str).str.strip() == "")
-        if missing_inc.any():
-            incoming.loc[missing_inc, "catch_id"] = [uuid.uuid4().hex[:10] for _ in range(int(missing_inc.sum()))]
-        merged = pd.concat([catch_df, incoming[CATCH_COLS]], ignore_index=True).drop_duplicates(
-            subset=["timestamp", "lat", "lon", "species"]
-        )
-        merged.to_csv(CATCH_CSV, index=False)
-        sb.success("Catch log merged.")
-        st.rerun()
-
+    # ---- data -------------------------------------------------------------
     readings, errors = fetch_conditions(float(lat), float(lon))
     zone = check_zone(float(lat), float(lon), mode, saltwater_zone, force_salt)
 
@@ -807,82 +345,14 @@ def main() -> None:
             "'Unavailable' and left out of scoring (not replaced with defaults): "
             + "; ".join(f"{k}: {v}" for k, v in errors.items())
         )
-
-    with st.expander("Log a catch from photo (uses live GPS & auto-fills weather)", expanded=False):
-        photo_file = st.file_uploader(
-            "Upload catch photo (JPG/JPEG/PNG)",
-            type=["jpg", "jpeg", "png", "webp"],
-            key="catch_photo_upload",
-        )
-        p_lat, p_lon, p_dt = None, None, None
-        if photo_file is not None:
-            st.image(photo_file, width=260)
-            p_lat, p_lon, p_dt = extract_photo_meta(photo_file)
-
-        if live_lat is not None and live_lon is not None:
-            init_lat, init_lon = float(live_lat), float(live_lon)
-            st.success(f"Catch location set to your live GPS ({init_lat:.5f}, {init_lon:.5f}).")
-        elif p_lat is not None and p_lon is not None:
-            init_lat, init_lon = float(p_lat), float(p_lon)
-            st.info(f"Using photo GPS ({init_lat:.5f}, {init_lon:.5f}) since live browser GPS is unavailable.")
-        else:
-            init_lat, init_lon = float(lat), float(lon)
-            st.info("Using current map coordinates (enable browser GPS for automatic live location).")
-
-        init_dt = p_dt if p_dt is not None else datetime.now()
-        auto_w = fetch_photo_weather(init_lat, init_lon, p_dt)
-
-        with st.form("catch_log_form"):
-            fc1, fc2, fc3 = st.columns(3)
-            all_species = list(SPECIES_DB.keys())
-            sp_idx = all_species.index(species_name) if species_name in all_species else 0
-            c_species = fc1.selectbox("Species caught", all_species, index=sp_idx)
-            c_bait_type = fc2.selectbox("Bait / lure type", BAIT_TYPES)
-            c_bait_color = fc3.text_input("Bait / lure color", placeholder="e.g. Chartreuse, Morning Glory, Gold")
-
-            fl1, fl2, fl3, fl4 = st.columns(4)
-            c_lat = fl1.number_input("Catch Lat", value=init_lat, format="%.5f")
-            c_lon = fl2.number_input("Catch Lon", value=init_lon, format="%.5f")
-            c_date = fl3.date_input("Catch Date", value=init_dt.date())
-            c_time = fl4.time_input("Catch Time", value=init_dt.time().replace(second=0, microsecond=0))
-
-            fw1, fw2, fw3, fw4, fw5 = st.columns(5)
-            c_temp = fw1.number_input("Air Temp (°F)", value=float(auto_w["temp_f"]), step=1.0)
-            c_wind = fw2.number_input("Wind (mph)", value=float(auto_w["wind_mph"]), step=1.0)
-            c_wdir = fw3.number_input("Wind Dir (°)", value=float(auto_w["wind_dir_deg"]), step=5.0)
-            c_press = fw4.number_input("Pressure (hPa)", value=float(auto_w["pressure_hpa"]), step=1.0)
-            c_cloud = fw5.number_input("Clouds (%)", value=float(auto_w["cloud_pct"]), step=5.0)
-
-            c_notes = st.text_input("Notes (optional)", placeholder="e.g. Cold front wind on grass/oyster edge")
-            save_btn = st.form_submit_button("Save catch & update map", type="primary")
-            if save_btn:
-                if not c_bait_color.strip():
-                    st.error("Enter the bait or lure color.")
-                else:
-                    dt_full = datetime.combine(c_date, c_time)
-                    saved_photo_path = save_uploaded_photo(photo_file)
-                    final_lat = float(live_lat) if live_lat is not None else float(c_lat)
-                    final_lon = float(live_lon) if live_lon is not None else float(c_lon)
-                    append_catch_row(
-                        {
-                            "catch_id": uuid.uuid4().hex[:10],
-                            "timestamp": dt_full.strftime("%Y-%m-%d %H:%M"),
-                            "lat": round(final_lat, 5),
-                            "lon": round(final_lon, 5),
-                            "species": c_species,
-                            "bait_type": c_bait_type,
-                            "bait_color": c_bait_color.strip().title(),
-                            "temp_f": float(c_temp),
-                            "wind_mph": float(c_wind),
-                            "wind_dir_deg": float(c_wdir) % 360.0,
-                            "pressure_hpa": float(c_press),
-                            "cloud_pct": float(c_cloud),
-                            "notes": c_notes.strip(),
-                            "photo_path": saved_photo_path,
-                        }
-                    )
-                    st.success("Catch saved at your location and added to the map.")
-                    st.rerun()
+    stale = net.stale_notes()
+    if stale:
+        st.info("A data service did not respond, so the last good copy is shown instead: "
+                + "; ".join(stale) + ". Values are labelled with their own timestamps in "
+                "'Data quality' below.")
+    if errors or stale:
+        if st.button("Retry data requests", key="retry_data"):
+            st.rerun()
 
     st.subheader("Current conditions")
     c1, c2, c3, c4 = st.columns(4)
@@ -908,20 +378,7 @@ def main() -> None:
     if not zone["ok"]:
         st.stop()
 
-    sim_conditions = st.toggle("Test custom / upcoming trip conditions", value=False, key="sim_cond")
-    match_temp_f = val["air_temp_f"]
-    match_wind_mph = val["wind_speed_mph"]
-    match_wind_dir = val["wind_dir_deg"]
-    match_pressure_hpa = val["pressure_hpa"]
-    match_cloud_pct = val["cloud_cover_pct"]
-    if sim_conditions:
-        sc1, sc2, sc3, sc4, sc5 = st.columns(5)
-        match_temp_f = sc1.slider("Temp (°F)", 30.0, 100.0, float(match_temp_f if match_temp_f is not None else 65.0))
-        match_wind_mph = sc2.slider("Wind (mph)", 0.0, 40.0, float(match_wind_mph if match_wind_mph is not None else 18.0))
-        match_wind_dir = sc3.slider("Wind Dir (°)", 0.0, 360.0, float(match_wind_dir if match_wind_dir is not None else 330.0))
-        match_pressure_hpa = sc4.slider("Pressure (hPa)", 990.0, 1035.0, float(match_pressure_hpa if match_pressure_hpa is not None else 1020.0))
-        match_cloud_pct = sc5.slider("Clouds (%)", 0.0, 100.0, float(match_cloud_pct if match_cloud_pct is not None else 40.0))
-
+    # ---- light panel ------------------------------------------------------
     st.subheader("Light")
     l1, l2, l3, l4 = st.columns(4)
     l1.metric("Light window", light_window)
@@ -943,6 +400,7 @@ def main() -> None:
         f"{'n/a' if cl is None else f'{cl:.0f}%'} (model values)."
     )
 
+    # ---- weather trends ---------------------------------------------------
     st.subheader("Weather trends and outlook")
     if trends is None:
         st.info("Hourly trend data unavailable right now; trend analysis was skipped.")
@@ -980,6 +438,7 @@ def main() -> None:
             "heuristic, not a forecaster's analysis."
         )
 
+    # ---- NOAA panel (saltwater) ------------------------------------------
     if not fresh:
         st.subheader("Tides and measured water data (NOAA)")
         t1, t2, t3, t4 = st.columns(4)
@@ -1016,6 +475,7 @@ def main() -> None:
             if r and r.value is not None:
                 col.caption(r.note)
 
+    # ---- effective tide inputs -------------------------------------------
     tide_source_note = ""
     if fresh:
         tide_state, tide_cycle = "N/A", "N/A"
@@ -1028,6 +488,7 @@ def main() -> None:
         if tide_input.startswith("Auto"):
             st.warning("NOAA tide data unavailable: using your manual tide selections.")
 
+    # ---- water temperature choice ----------------------------------------
     measured = [
         readings[k]
         for k in ("coops_wtmp_f", "buoy_wtmp_f")
@@ -1037,7 +498,7 @@ def main() -> None:
     if use_wt and wt_val is not None:
         temp_f, temp_key, temp_note = float(wt_val), "USER", "Entered by you"
     elif not fresh and measured and (measured[0].distance_nm or 0) <= MAX_MEASURED_TEMP_NM:
-        temp_f, temp_key = float(measured[0].value), "MEAS"
+        temp_f, temp_key = float(measured[0].value), "MEAS"  # type: ignore[arg-type]
         temp_note = measured[0].note
     elif not fresh and val["sst_f"] is not None:
         temp_f, temp_key, temp_note = float(val["sst_f"]), "SST", "Model grid cell"
@@ -1101,7 +562,14 @@ def main() -> None:
                                   grid_lat=float(lat), grid_lon=float(lon)))
     with st.expander("Data quality: where every value comes from"):
         st.dataframe(data_quality_rows(readings, extras), width="stretch", hide_index=True)
+        st.caption(
+            "'measured' = reading from a real station/buoy (distance shown). 'modeled' = "
+            "output of a weather/ocean model at the grid cell shown, not a sensor at your "
+            "spot. 'forecast' = NOAA prediction. 'user-entered', 'computed' and "
+            "'estimated' are labeled as such."
+        )
 
+    # ---- scoring ----------------------------------------------------------
     key_vars = ["wind_speed_mph", "wind_dir_deg", "wind_gusts_mph", "cloud_cover_pct",
                 "precip_in", "pressure_hpa"]
     if not fresh:
@@ -1123,11 +591,30 @@ def main() -> None:
         moon_phase=moon_phase,
         light_window=light_window,
     )
-    fallback_spots = generate_all_candidate_spots(
+    spots = generate_all_candidate_spots(
         center_lat=float(lat), center_lon=float(lon), radius_nm=float(radius_nm), **common
     )
+    # The score above (feeding, tackle, why) is condition-based. Spots come only from YOUR
+    # logged catches: compare today's conditions with the conditions of every past catch.
+    all_catches = catchlog.list_catches()
+    current_feats = {
+        "water_temp_f": temp_f,
+        "air_temp_f": val["air_temp_f"],
+        "wind_mph": val["wind_speed_mph"],
+        "wind_dir_deg": val["wind_dir_deg"],
+        "pressure_d3": trends["pressure_d3"] if trends else None,
+        "cloud_pct": val["cloud_cover_pct"],
+        "tide_state": tide_state,
+        "tide_cycle": tide_cycle,
+        "light_window": light_window,
+    }
+    species_catches = [c for c in all_catches if c["species"] == species_name]
+    learned = learn.recommend(
+        all_catches, current_feats, species=species_name,
+        center=(float(lat), float(lon)), max_dist_nm=float(radius_nm),
+    )
     summary = summarize_species(
-        spots=fallback_spots,
+        spots=spots,
         temp_source=temp_key,
         clarity_level=clarity_level,
         data_completeness=completeness,
@@ -1136,21 +623,6 @@ def main() -> None:
         **common,
     )
 
-    learned_spots = score_catches_for_conditions(
-        catch_df,
-        center_lat=float(lat),
-        center_lon=float(lon),
-        radius_nm=float(radius_nm),
-        species_name=species_name,
-        target_temp_f=match_temp_f,
-        target_wind_mph=match_wind_mph,
-        target_wind_dir=match_wind_dir,
-        target_pressure_hpa=match_pressure_hpa,
-        target_cloud_pct=match_cloud_pct,
-    )
-
-    using_learned = len(learned_spots) > 0
-
     if not summary["zone_ok"]:
         st.warning(
             f"{profile.common_name} is mainly a {profile.category.lower()} species, which "
@@ -1158,20 +630,26 @@ def main() -> None:
             "type if that is wrong."
         )
 
+    # ---- layout -----------------------------------------------------------
     left, right = st.columns([3, 2])
 
     with left:
-        st.subheader("Logged catches map")
-        fmap = build_catches_only_map(
-            catch_df,
-            center_lat=float(lat),
-            center_lon=float(lon),
+        st.subheader("Map")
+        fmap = build_map(
+            lat=float(lat), lon=float(lon), radius_nm=float(radius_nm),
+            catches=all_catches, learned=learned, tz=tz,
         )
         st_folium(fmap, height=560, use_container_width=True, returned_objects=[])
-        if catch_df.empty:
-            st.caption("No catches logged yet. Log a catch above to place a marker on this map.")
+        if not all_catches:
+            st.caption("No catches logged yet. Log one on the 'Catch log & learned spots' page "
+                       "and it appears here as a pin.")
         else:
-            st.caption(f"Showing only your {len(catch_df)} logged catch(es). Click any pin for catch details.")
+            st.caption(
+                f"Pins are your {len(all_catches)} logged catch(es); click one for details. "
+                "Circles are learned spots for the target species, sized and colored by how "
+                "closely today's conditions match the conditions of your past catches there "
+                "(green 60+, orange 30+)."
+            )
 
     with right:
         st.subheader(profile.common_name)
@@ -1182,17 +660,27 @@ def main() -> None:
         m1.metric("Habitat fit", "Unknown" if hs is None else f"{hs}%")
         m2.metric("Feeding", f"{summary['feeding_activity']}% ({summary['activity_label']})")
         m3.metric("Confidence", f"{summary['confidence']}%")
+        st.caption(
+            "Confidence reflects data availability and is capped at 60% until real habitat "
+            "data is added."
+        )
 
-        if using_learned:
-            top = learned_spots[0]
+        if learned:
+            top = learned[0]
             st.markdown(
-                f"**Top condition match:** {top['cardinal']} of center, {top['dist_nm']} NM "
-                f"({top['lat']:.4f}, {top['lon']:.4f}) — **Match: {top['score']}%** across "
-                f"{top['catches']} logged catch(es) in {top['cond_summary']}."
+                f"**Best learned spot:** {top['lat']:.4f}, {top['lon']:.4f} · match "
+                f"**{top['score']}** · {top['n_similar']} of {top['n_catches']} catches there "
+                f"were in conditions like now (confidence {top['confidence']})."
             )
-            st.markdown(f"**Logged lure that worked here:** **{top['lure']}**")
-            if top["notes"]:
-                st.caption(f"Catch note: {top['notes']}")
+            if top["top_baits"]:
+                st.markdown("**Worked in similar conditions:** "
+                            + "; ".join(b for b, _ in top["top_baits"]))
+        elif species_catches:
+            st.info(f"None of your {len(species_catches)} {profile.common_name} catch(es) are "
+                    "inside the search radius. Widen the radius or move the search center.")
+        else:
+            st.info(f"No {profile.common_name} catches logged yet. Spot recommendations start "
+                    "once you log some; every catch you add makes them better.")
 
         st.markdown(
             "**Recommended tackle**" + (" (stained / windy)" if summary["is_stained"] else " (clear)")
@@ -1209,182 +697,37 @@ def main() -> None:
         for line in summary["why"]:
             st.markdown(f"- {line}")
 
-    if using_learned:
-        st.subheader("Condition-matched spots from your catches")
+        if summary["notes"]:
+            st.markdown("**Context (not part of the score)**")
+            for line in summary["notes"]:
+                st.markdown(f"- {line}")
+
+        st.markdown(f"**Typical forage for this species:** {', '.join(summary['forage'])}")
+        st.caption("Forage is species knowledge, not an observation of bait at this location.")
+        st.markdown(f"**Structure types it favors:** {', '.join(summary['structures'])}")
+
+    if learned:
+        st.subheader(f"Learned spots for {profile.common_name}")
         st.dataframe(
             [
                 {
                     "Rank": i,
-                    "Match %": sp["score"],
-                    "Species": sp["species"],
-                    "Bait / Lure": sp["lure"],
-                    "Catches": sp["catches"],
-                    "Logged Conditions": sp["cond_summary"],
-                    "Direction": sp["cardinal"],
-                    "Distance (NM)": sp["dist_nm"],
-                    "Lat": sp["lat"],
-                    "Lon": sp["lon"],
+                    "Match": sp["score"],
+                    "Catches": sp["n_catches"],
+                    "In similar conditions": sp["n_similar"],
+                    "What worked": "; ".join(b for b, _ in sp["top_baits"]),
+                    "Direction": cardinal(bearing_deg(float(lat), float(lon), sp["lat"], sp["lon"])),
+                    "Distance (NM)": round(calc_nm(float(lat), float(lon), sp["lat"], sp["lon"]), 1),
+                    "Lat": round(sp["lat"], 4),
+                    "Lon": round(sp["lon"], 4),
                 }
-                for i, sp in enumerate(learned_spots[:5], start=1)
+                for i, sp in enumerate(learned[:5], start=1)
             ],
             width="stretch",
             hide_index=True,
         )
-
-    if not catch_df.empty:
-        with st.expander(f"Logged catch history ({len(catch_df)} catches) — View, Edit, or Delete", expanded=False):
-            sorted_catches = catch_df.sort_values("timestamp", ascending=False).reset_index(drop=True)
-            display_cols = [
-                "timestamp",
-                "species",
-                "bait_color",
-                "bait_type",
-                "lat",
-                "lon",
-                "temp_f",
-                "wind_mph",
-                "pressure_hpa",
-                "notes",
-            ]
-            st.dataframe(sorted_catches[display_cols], width="stretch", hide_index=True)
-
-            st.markdown("#### View, Edit, or Delete a Catch")
-            catch_ids = sorted_catches["catch_id"].astype(str).tolist()
-            label_map = {
-                str(r.catch_id): f"{r.timestamp} — {r.species} ({r.bait_color} {r.bait_type}) @ ({r.lat:.4f}, {r.lon:.4f})"
-                for r in sorted_catches.itertuples()
-            }
-            selected_id = st.selectbox(
-                "Select a logged catch",
-                catch_ids,
-                format_func=lambda cid: label_map.get(cid, cid),
-                key="manage_catch_select",
-            )
-            sel_row = sorted_catches[sorted_catches["catch_id"].astype(str) == selected_id].iloc[0]
-
-            view_col, edit_col = st.columns([1, 2])
-            with view_col:
-                st.markdown("**Catch Details**")
-                p_path = str(sel_row["photo_path"]).strip() if pd.notna(sel_row["photo_path"]) else ""
-                if p_path and os.path.exists(p_path):
-                    st.image(p_path, width=260)
-                else:
-                    st.caption("No photo saved for this catch.")
-                st.markdown(
-                    f"- **Date/Time:** {sel_row['timestamp']}\n"
-                    f"- **Species:** {sel_row['species']}\n"
-                    f"- **Lure/Bait:** {sel_row['bait_color']} {sel_row['bait_type']}\n"
-                    f"- **Location:** {float(sel_row['lat']):.5f}, {float(sel_row['lon']):.5f}\n"
-                    f"- **Conditions:** {float(sel_row['temp_f']):.0f}°F, "
-                    f"{float(sel_row['wind_mph']):.0f} mph wind ({float(sel_row['wind_dir_deg']):.0f}°), "
-                    f"{float(sel_row['pressure_hpa']):.0f} hPa, {float(sel_row['cloud_pct']):.0f}% clouds"
-                )
-                if pd.notna(sel_row["notes"]) and str(sel_row["notes"]).strip():
-                    st.caption(f"Notes: {sel_row['notes']}")
-
-                if st.button("Delete this catch", type="secondary", key=f"del_btn_{selected_id}"):
-                    delete_catch_row(selected_id)
-                    st.success("Catch deleted and map updated.")
-                    st.rerun()
-
-            with edit_col:
-                st.markdown("**Edit Catch Info**")
-                sel_dt = _parse_catch_dt(sel_row["timestamp"])
-                all_sp = list(SPECIES_DB.keys())
-                cur_sp = str(sel_row["species"])
-                if cur_sp not in all_sp:
-                    all_sp = [cur_sp] + all_sp
-                cur_bt = str(sel_row["bait_type"])
-                bt_opts = BAIT_TYPES if cur_bt in BAIT_TYPES else [cur_bt] + BAIT_TYPES
-
-                with st.form(f"edit_catch_form_{selected_id}"):
-                    ec1, ec2, ec3 = st.columns(3)
-                    e_species = ec1.selectbox("Species", all_sp, index=all_sp.index(cur_sp))
-                    e_bait_type = ec2.selectbox("Bait / lure type", bt_opts, index=bt_opts.index(cur_bt))
-                    e_bait_color = ec3.text_input(
-                        "Bait / lure color",
-                        value="" if pd.isna(sel_row["bait_color"]) else str(sel_row["bait_color"]),
-                    )
-
-                    el1, el2, el3, el4 = st.columns(4)
-                    e_lat = el1.number_input("Lat", value=float(sel_row["lat"]), format="%.5f")
-                    e_lon = el2.number_input("Lon", value=float(sel_row["lon"]), format="%.5f")
-                    e_date = el3.date_input("Date", value=sel_dt.date())
-                    e_time = el4.time_input("Time", value=sel_dt.time().replace(second=0, microsecond=0))
-
-                    ew1, ew2, ew3, ew4, ew5 = st.columns(5)
-                    e_temp = ew1.number_input(
-                        "Temp (°F)",
-                        value=float(sel_row["temp_f"]) if pd.notna(sel_row["temp_f"]) else 70.0,
-                        step=1.0,
-                    )
-                    e_wind = ew2.number_input(
-                        "Wind (mph)",
-                        value=float(sel_row["wind_mph"]) if pd.notna(sel_row["wind_mph"]) else 10.0,
-                        step=1.0,
-                    )
-                    e_wdir = ew3.number_input(
-                        "Wind Dir (°)",
-                        value=float(sel_row["wind_dir_deg"]) if pd.notna(sel_row["wind_dir_deg"]) else 135.0,
-                        step=5.0,
-                    )
-                    e_press = ew4.number_input(
-                        "Pressure (hPa)",
-                        value=float(sel_row["pressure_hpa"]) if pd.notna(sel_row["pressure_hpa"]) else 1015.0,
-                        step=1.0,
-                    )
-                    e_cloud = ew5.number_input(
-                        "Clouds (%)",
-                        value=float(sel_row["cloud_pct"]) if pd.notna(sel_row["cloud_pct"]) else 25.0,
-                        step=5.0,
-                    )
-
-                    e_notes = st.text_input(
-                        "Notes",
-                        value="" if pd.isna(sel_row["notes"]) else str(sel_row["notes"]),
-                    )
-                    e_photo = st.file_uploader(
-                        "Replace photo (optional)",
-                        type=["jpg", "jpeg", "png", "webp"],
-                        key=f"edit_photo_{selected_id}",
-                    )
-
-                    if st.form_submit_button("Save changes", type="primary"):
-                        if not e_bait_color.strip():
-                            st.error("Enter the bait or lure color.")
-                        else:
-                            new_photo_path = (
-                                "" if pd.isna(sel_row["photo_path"]) else str(sel_row["photo_path"]).strip()
-                            )
-                            if e_photo is not None:
-                                if new_photo_path and os.path.exists(new_photo_path):
-                                    try:
-                                        os.remove(new_photo_path)
-                                    except OSError:
-                                        pass
-                                new_photo_path = save_uploaded_photo(e_photo)
-
-                            new_dt = datetime.combine(e_date, e_time)
-                            update_catch_row(
-                                selected_id,
-                                {
-                                    "timestamp": new_dt.strftime("%Y-%m-%d %H:%M"),
-                                    "lat": round(float(e_lat), 5),
-                                    "lon": round(float(e_lon), 5),
-                                    "species": e_species,
-                                    "bait_type": e_bait_type,
-                                    "bait_color": e_bait_color.strip().title(),
-                                    "temp_f": float(e_temp),
-                                    "wind_mph": float(e_wind),
-                                    "wind_dir_deg": float(e_wdir) % 360.0,
-                                    "pressure_hpa": float(e_press),
-                                    "cloud_pct": float(e_cloud),
-                                    "notes": e_notes.strip(),
-                                    "photo_path": new_photo_path,
-                                },
-                            )
-                            st.success("Catch updated.")
-                            st.rerun()
+        st.caption("Built only from catches you logged, so it is only as good as your log: "
+                   "spots you fish often look better, and spots you never fished are invisible.")
 
     forecast_section(
         profile=profile,
