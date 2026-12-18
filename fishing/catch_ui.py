@@ -533,6 +533,29 @@ def _hist_tab() -> None:
             st.rerun()
 
 
+def render_action_buttons() -> None:
+    """The two big buttons. Shown at the top of BOTH pages."""
+    if msg := st.session_state.pop("saved_msg", None):
+        st.success(msg)
+    b1, b2 = st.columns(2)
+    if b1.button("📷  UPLOAD PHOTO", type="primary", use_container_width=True, key="btn_photo"):
+        st.session_state["action"] = "photo"
+    if b2.button("📍  ADD STRUCTURE", type="primary", use_container_width=True, key="btn_struct"):
+        st.session_state["action"] = "structure"
+    action = st.session_state.get("action")
+    if action:
+        with st.container(border=True):
+            if st.button("Close", key="btn_close"):
+                st.session_state["action"] = None
+                st.rerun()
+            if action == "photo":
+                st.subheader("Upload a photo of your catch")
+                _safe(_log_tab)  # photo reading and autofill do not need the database
+            else:
+                st.subheader("Add a structure spot")
+                _safe(_structure_form)
+
+
 def render_catch_page() -> None:
     st.title("Catch Log & Learned Spots")
     db_ok, backend = True, "unknown"
@@ -556,25 +579,7 @@ def render_catch_page() -> None:
         st.warning("Saving to a local file. On a cloud host this is erased whenever the app "
                    "restarts. Set DATABASE_URL to a hosted Postgres database to keep your "
                    "catches, photos and spots permanently.")
-    if msg := st.session_state.pop("saved_msg", None):
-        st.success(msg)
-    b1, b2 = st.columns(2)
-    if b1.button("📷  UPLOAD PHOTO", type="primary", use_container_width=True, key="btn_photo"):
-        st.session_state["action"] = "photo"
-    if b2.button("📍  ADD STRUCTURE", type="primary", use_container_width=True, key="btn_struct"):
-        st.session_state["action"] = "structure"
-    action = st.session_state.get("action")
-    if action:
-        with st.container(border=True):
-            if st.button("Close", key="btn_close"):
-                st.session_state["action"] = None
-                st.rerun()
-            if action == "photo":
-                st.subheader("Upload a photo of your catch")
-                _safe(_log_tab)  # photo reading and autofill do not need the database
-            else:
-                st.subheader("Add a structure spot")
-                _safe(_structure_form)
+    render_action_buttons()
 
     t_map, t_rec, t_hist = st.tabs(["Map", "Today's best", "Catch history"])
     for tab, fn in ((t_map, _spots_tab), (t_rec, _rec_tab), (t_hist, _hist_tab)):
