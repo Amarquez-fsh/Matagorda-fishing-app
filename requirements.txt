@@ -16,3 +16,5 @@ streamlit-folium
 streamlit-js-eval
 # optional: lets iPhone HEIC photos open
 # pillow-heif
+sqlalchemy
+psycopg2-binary
