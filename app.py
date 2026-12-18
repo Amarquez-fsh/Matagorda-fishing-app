@@ -13,7 +13,7 @@ from streamlit_js_eval import get_geolocation
 
 from fishing import net
 from fishing.astro import moon_phase_name, suggest_light_window, suggest_tide_cycle, sun_summary
-from fishing.catch_ui import render_catch_page
+from fishing.catch_ui import render_catch_page, render_saved_map
 from fishing.constants import DEFAULT_LAT, DEFAULT_LON, LIGHT_WINDOWS, MOON_PHASES, TIDE_CYCLES, WEATHER_PROVIDER
 from fishing.forecast import WINDOWS, best_times, hourly_feeding, window_summary
 from fishing.formatting import fmt_duration, fmt_hour, fmt_local, fmt_or_unavail, viewer_tz
@@ -37,7 +37,7 @@ st.set_page_config(
 _CONDITIONS_KEYS = (
     "lat", "lon", "mode", "species", "zone", "force_salt", "place_query", "use_gps", "radius",
     "use_wt", "wt_val", "moon", "tide_input", "tide_state", "tide_cycle", "light_input",
-    "light", "clarity",
+    "light", "clarity", "show_zones",
 )
 
 
@@ -321,6 +321,10 @@ def main() -> None:
     lat = sb.number_input("Latitude", -90.0, 90.0, key="lat", format="%.4f", step=0.01)
     lon = sb.number_input("Longitude", -180.0, 180.0, key="lon", format="%.4f", step=0.01)
     radius_nm = sb.slider("Search radius (NM)", 0.5, 25.0, 5.0, 0.5, key="radius")
+    show_zones = sb.checkbox(
+        "Show estimated search zones (experimental)", value=False, key="show_zones",
+        help="Auto-generated from weather and tide only. They are NOT spots you saved.",
+    )
 
     sb.subheader("Water temperature")
     use_wt = sb.checkbox("I know the water temperature", key="use_wt")
@@ -660,20 +664,24 @@ def main() -> None:
     left, right = st.columns([3, 2])
 
     with left:
-        st.subheader(f"Estimated search zones: {profile.common_name}")
-        fmap = build_map(
-            lat=float(lat),
-            lon=float(lon),
-            radius_nm=float(radius_nm),
-            heat_points=heat_points,
-            top_spots=summary["ranked"],
-        )
-        st_folium(fmap, height=560, use_container_width=True, returned_objects=[])
-        st.caption(
-            "Heat map = condition scores on a grid around the search center (wind, tide, "
-            "light, temperature). It does NOT show surveyed structure, depth or fish. "
-            "Orange markers are the top 5 zones. Scores use current conditions only."
-        )
+        if show_zones:
+            st.subheader(f"Estimated search zones: {profile.common_name}")
+            fmap = build_map(
+                lat=float(lat),
+                lon=float(lon),
+                radius_nm=float(radius_nm),
+                heat_points=heat_points,
+                top_spots=summary["ranked"],
+            )
+            st_folium(fmap, height=560, use_container_width=True, returned_objects=[])
+            st.caption(
+                "Heat map = condition scores on a grid around the search center (wind, tide, "
+                "light, temperature). It does NOT show surveyed structure, depth or fish. "
+                "Orange markers are the top 5 zones. Scores use current conditions only."
+            )
+        else:
+            st.subheader("Your spots and catches")
+            render_saved_map(float(lat), float(lon), zoom=11, key="cond_saved_map")
 
     with right:
         st.subheader(profile.common_name)
@@ -689,13 +697,14 @@ def main() -> None:
             "data is added."
         )
 
-        top = summary["top"]
-        st.markdown(
-            f"**Top-scoring zone:** {top['cardinal']} of center, {top['dist_nm']} NM "
-            f"({top['lat']:.4f}, {top['lon']:.4f}). Look for "
-            f"{top['structure'].lower()}; typical depth about {top['depth_ft']} ft "
-            "(species-range estimate, not a depth reading)."
-        )
+        if show_zones:
+            top = summary["top"]
+            st.markdown(
+                f"**Top-scoring zone:** {top['cardinal']} of center, {top['dist_nm']} NM "
+                f"({top['lat']:.4f}, {top['lon']:.4f}). Look for "
+                f"{top['structure'].lower()}; typical depth about {top['depth_ft']} ft "
+                "(species-range estimate, not a depth reading)."
+            )
 
         st.markdown(
             "**Recommended tackle**" + (" (stained / windy)" if summary["is_stained"] else " (clear)")
@@ -721,24 +730,25 @@ def main() -> None:
         st.caption("Forage is species knowledge, not an observation of bait at this location.")
         st.markdown(f"**Structure types it favors:** {', '.join(summary['structures'])}")
 
-    st.subheader("Top 5 search zones")
-    st.dataframe(
-        [
-            {
-                "Rank": i,
-                "Score": sp["score"],
-                "Structure type to look for": sp["structure"],
-                "Direction": sp["cardinal"],
-                "Distance (NM)": sp["dist_nm"],
-                "Typical depth (ft)": sp["depth_ft"],
-                "Lat": sp["lat"],
-                "Lon": sp["lon"],
-            }
-            for i, sp in enumerate(summary["ranked"], start=1)
-        ],
-        width="stretch",
-        hide_index=True,
-    )
+    if show_zones:
+        st.subheader("Top 5 search zones")
+        st.dataframe(
+            [
+                {
+                    "Rank": i,
+                    "Score": sp["score"],
+                    "Structure type to look for": sp["structure"],
+                    "Direction": sp["cardinal"],
+                    "Distance (NM)": sp["dist_nm"],
+                    "Typical depth (ft)": sp["depth_ft"],
+                    "Lat": sp["lat"],
+                    "Lon": sp["lon"],
+                }
+                for i, sp in enumerate(summary["ranked"], start=1)
+            ],
+            width="stretch",
+            hide_index=True,
+        )
 
     forecast_section(
         profile=profile,
