@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import (Column, Float, Integer, LargeBinary, MetaData, String, Table, Text,
-                        create_engine, delete, insert, select)
+                        create_engine, delete, insert, select, text)
 
 SQLITE_PATH = Path(os.environ.get("FISHING_DB", "data/fishing.db"))
 
@@ -76,8 +76,9 @@ def _url() -> str:
 def engine():
     global _engine
     if _engine is None:
-        _engine = create_engine(_url(), pool_pre_ping=True, pool_recycle=300)
-        _meta.create_all(_engine)
+        eng = create_engine(_url(), pool_pre_ping=True, pool_recycle=300)
+        _meta.create_all(eng)   # if this fails, _engine stays unset so the next call retries
+        _engine = eng
     return _engine
 
 
@@ -148,3 +149,39 @@ def list_spots() -> list[dict[str, Any]]:
 def delete_spot(spot_id: int) -> None:
     with engine().begin() as c:
         c.execute(delete(spots).where(spots.c.id == spot_id))
+
+
+# ---------------------------------------------------------------- self-test
+def diagnose() -> list[tuple[str, bool, str]]:
+    """Step-by-step check: (label, ok, detail). Never reveals the password."""
+    from sqlalchemy.engine import make_url
+
+    out: list[tuple[str, bool, str]] = []
+    try:
+        u = make_url(_url())
+        pw = f"set ({len(u.password)} characters)" if u.password else "MISSING"
+        if u.drivername.startswith("sqlite"):
+            out.append(("DATABASE_URL", False,
+                        "not found, so the app is using a local file that cloud hosts erase"))
+        else:
+            out.append(("DATABASE_URL", True, f"host {u.host}, user {u.username}, "
+                        f"database {u.database}, password {pw}"))
+    except Exception as e:
+        return [("DATABASE_URL", False, f"could not be read: {type(e).__name__}: {e}")]
+    try:
+        eng = engine()
+        with eng.connect() as c:
+            c.execute(text("SELECT 1"))
+        out.append(("Connect and create tables", True, "ok"))
+    except Exception as e:
+        first = (str(e).splitlines() or [type(e).__name__])[0]
+        return out + [("Connect and create tables", False, first[:300])]
+    try:
+        sid = add_spot(name="__selftest__", structure="Other", lat=0.0, lon=0.0,
+                       faces=None, notes="")
+        delete_spot(sid)
+        out.append(("Save and delete a test row", True, "ok"))
+    except Exception as e:
+        first = (str(e).splitlines() or [type(e).__name__])[0]
+        out.append(("Save and delete a test row", False, first[:300]))
+    return out

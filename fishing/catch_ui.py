@@ -110,6 +110,9 @@ def _spots_tab() -> None:
                     use_container_width=True, key="spot_map",
                     returned_objects=["last_clicked", "center", "zoom"])
     _legend()
+    _lc = (out or {}).get("last_clicked") if out else None
+    st.caption("Last map click: " + (f"{_lc['lat']:.5f}, {_lc['lng']:.5f}" if _lc
+                                      else "none received yet. Tap the map once."))
     if out:
         if out.get("center"):
             view["center"] = (out["center"]["lat"], out["center"]["lng"])
@@ -162,9 +165,25 @@ def _spots_tab() -> None:
                 st.rerun()
 
 
+def _db_problem(e: Exception) -> None:
+    msg = str(e).splitlines()[0] if str(e) else type(e).__name__
+    if len(msg) > 300:
+        msg = msg[:300] + "..."
+    st.error(
+        "Cannot connect to the database, so saved spots and catches cannot be loaded. "
+        "Check DATABASE_URL in your Streamlit secrets (a 'password authentication failed' "
+        "message means the password in the URL is wrong; copy a fresh connection string from "
+        f"Neon).\n\nDetails: {msg}"
+    )
+
+
 def render_saved_map(lat: float, lon: float, zoom: int = 11, key: str = "saved_map") -> None:
     """Satellite map showing ONLY the person's own marked spots and logged catches."""
-    spots, catches = catchlog.list_spots(), catchlog.list_catches()
+    try:
+        spots, catches = catchlog.list_spots(), catchlog.list_catches()
+    except Exception as e:
+        _db_problem(e)
+        return
     fmap = _make_map((lat, lon), zoom, spots=spots, catches=catches)
     st_folium(fmap, height=560, use_container_width=True, key=key, returned_objects=[])
     if not spots and not catches:
@@ -216,6 +235,8 @@ def _log_tab() -> None:
     up = st.file_uploader("Photo of your catch", type=["jpg", "jpeg", "png", "webp", "heic"],
                           key=f"up_{n}")
     raw = up.getvalue() if up else None
+    if raw:
+        st.caption(f"Photo received ({len(raw) / 1024:.0f} KB).")
     if raw is None and st.button("Log without a photo"):
         st.session_state["manual_log"] = True
     if raw is None and not st.session_state.get("manual_log"):
@@ -455,7 +476,18 @@ def _hist_tab() -> None:
 
 def render_catch_page() -> None:
     st.title("Catch Log & Learned Spots")
-    if catchlog.backend() == "sqlite":
+    db_ok, backend = True, "unknown"
+    try:
+        backend = catchlog.backend()
+        catchlog.list_spots()  # forces a real connection so a bad password shows up here
+    except Exception as e:
+        db_ok = False
+        _db_problem(e)
+    with st.expander("Connection check", expanded=not db_ok):
+        if st.button("Run database self-test", key="db_selftest"):
+            for label, ok, detail in catchlog.diagnose():
+                (st.success if ok else st.error)(f"{label}: {detail}")
+    if db_ok and backend == "sqlite":
         st.warning("Saving to a local file. On a cloud host this is erased whenever the app "
                    "restarts. Set DATABASE_URL to a hosted Postgres database to keep your "
                    "catches, photos and spots permanently.")
@@ -463,11 +495,11 @@ def render_catch_page() -> None:
         st.success(msg)
     t_log, t_map, t_rec, t_hist = st.tabs(
         ["Log a catch", "Map & spots", "Today's best", "Catch history"])
-    with t_log:
+    with t_log:  # always available: photo reading and autofill do not need the database
         _safe(_log_tab)
-    with t_map:
-        _safe(_spots_tab)
-    with t_rec:
-        _safe(_rec_tab)
-    with t_hist:
-        _safe(_hist_tab)
+    for tab, fn in ((t_map, _spots_tab), (t_rec, _rec_tab), (t_hist, _hist_tab)):
+        with tab:
+            if db_ok:
+                _safe(fn)
+            else:
+                st.info("This tab needs the database connection. See the error at the top.")
