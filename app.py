@@ -239,7 +239,7 @@ def forecast_section(
 def main() -> None:
     # ---- page switch: conditions & forecast (below) vs. catch log ----------
     page = st.sidebar.radio(
-        "Page", ["Conditions & forecast", "Catch log & learned spots"], key="page"
+        "Page", ["Catch log & learned spots", "Conditions & forecast"], key="page"
     )
     if page.startswith("Catch"):
         for k in _CONDITIONS_KEYS:  # keep the conditions page's settings while away
