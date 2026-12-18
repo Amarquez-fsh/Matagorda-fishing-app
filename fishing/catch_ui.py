@@ -1,15 +1,20 @@
-"""Catch log pieces for the main page: log a catch from a photo, browse/edit/back up history.
-Learned spots are drawn on the main page map (see app.py and learn.py)."""
+"""Streamlit page: log a catch from a photo, mark structure on a satellite map, see today's
+best spots, browse history."""
 from __future__ import annotations
 
+import csv
 import hashlib
+import html
+import io
 from datetime import datetime, timezone
 from typing import Any
 
+import folium
 import streamlit as st
+from streamlit_folium import st_folium
 from streamlit_js_eval import get_geolocation
 
-from fishing import catchlog, learn, photo
+from fishing import basemaps, catchlog, learn, photo, structure
 from fishing.constants import DEFAULT_LAT, DEFAULT_LON
 from fishing.formatting import viewer_tz
 from fishing.history_weather import snapshot
@@ -17,35 +22,149 @@ from fishing.species import SPECIES_DB
 
 BAIT_TYPES = ["Live bait", "Cut / dead bait", "Soft plastic", "Hard bait (plug / crankbait)",
               "Spoon", "Jig", "Topwater", "Fly", "Other"]
+FACES = ["Unknown", "N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 
 
-def water_type_of(species: str) -> str | None:
-    """'Saltwater' or 'Freshwater' for a known species, None for 'Other'.
-    (Species categories are Inshore / Nearshore / Offshore / Freshwater, but the learning
-    code and the saved catches only distinguish salt from fresh.)"""
-    p = SPECIES_DB.get(species)
-    if p is None:
-        return None
-    return "Freshwater" if p.category == "Freshwater" else "Saltwater"
+@st.cache_data(ttl=900, show_spinner=False)
+def _snap(lat: float, lon: float, when_iso: str, wt: float | None, tide: bool) -> dict[str, Any]:
+    return snapshot(lat, lon, datetime.fromisoformat(when_iso), water_temp_f=wt, tide=tide)
 
 
-def _num(x: Any, default: float = 0.0) -> float:
-    try:
-        return float(x)
-    except (TypeError, ValueError):
-        return default
+def _home(spots: list[dict], catches: list[dict]) -> tuple[float, float]:
+    """Where to center: the most recently added spot or catch."""
+    pts = [(s["created_at"], s["lat"], s["lon"]) for s in spots]
+    pts += [(c["created_at"], c["lat"], c["lon"]) for c in catches]
+    if not pts:
+        return (DEFAULT_LAT, DEFAULT_LON)
+    _, la, lo = max(pts)
+    return (la, lo)
 
 
-def _snap(lat: float, lon: float, when: datetime, wt: float | None, salt: bool) -> dict[str, Any]:
-    """Conditions snapshot. Its HTTP requests are cached on success only (fishing.net), so a
-    failed lookup is retried on the next run instead of being remembered and saved."""
-    return snapshot(lat, lon, when, water_temp_f=wt, tide=salt)
+# ===================================================================== map
+def _make_map(center: tuple[float, float], zoom: int, *, spots: list[dict],
+              catches: list[dict], scores: dict[int, int] | None = None,
+              pending: tuple[float, float] | None = None, fit: bool = False) -> folium.Map:
+    fmap = folium.Map(location=list(center), zoom_start=zoom, tiles=None, max_zoom=21)
+    basemaps.add_basemaps(fmap)
+
+    fg = folium.FeatureGroup(name="My marked spots", show=True)
+    for s in spots:
+        sc = None if scores is None else scores.get(s["id"])
+        if sc is None:
+            fill = structure.STRUCTURES.get(s["structure"], {}).get("color", "#888")
+        else:
+            fill = "#2e9e4f" if sc >= 65 else "#f0a030" if sc >= 45 else "#888888"
+        label = html.escape(s["name"] or s["structure"])
+        body = f"<b>{label}</b><br>{html.escape(s['structure'])}"
+        if sc is not None:
+            body += f"<br>Today's score: {sc}"
+        if s.get("notes"):
+            body += f"<br>{html.escape(s['notes'])}"
+        folium.CircleMarker(
+            [s["lat"], s["lon"]], radius=9, color="white", weight=2, fill=True,
+            fill_color=fill, fill_opacity=0.9, tooltip=label,
+            popup=folium.Popup(body, max_width=260),
+        ).add_to(fg)
+    fg.add_to(fmap)
+
+    fc = folium.FeatureGroup(name="My catches", show=True)
+    for c in catches:
+        folium.CircleMarker(
+            [c["lat"], c["lon"]], radius=5, color="white", weight=1, fill=True,
+            fill_color="#1e66f5", fill_opacity=0.95,
+            tooltip=f"{c['species']} · {c['caught_dt']:%b %d, %Y}",
+        ).add_to(fc)
+    fc.add_to(fmap)
+
+    if pending:
+        folium.Marker(list(pending), tooltip="New spot (not saved yet)",
+                      icon=folium.Icon(color="red", icon="plus", prefix="fa")).add_to(fmap)
+    if fit:
+        pts = [[s["lat"], s["lon"]] for s in spots] + [[c["lat"], c["lon"]] for c in catches]
+        if len(pts) > 1:
+            fmap.fit_bounds(pts, padding=(30, 30))
+    basemaps.finish(fmap)
+    return fmap
 
 
+def _legend() -> None:
+    with st.expander("Color key"):
+        st.markdown(
+            " &nbsp; ".join(f"<span style='color:{p['color']}'>●</span> {n}"
+                            for n, p in structure.STRUCTURES.items())
+            + " &nbsp; <span style='color:#1e66f5'>●</span> catch",
+            unsafe_allow_html=True)
+
+
+def _spots_tab() -> None:
+    spots, catches = catchlog.list_spots(), catchlog.list_catches()
+    view = st.session_state.setdefault("map_view", {"center": _home(spots, catches), "zoom": 11})
+    pn = st.session_state.get("pin_n", 0)
+    pending = st.session_state.get("pending_pin")
+
+    st.caption("Zoom in on the satellite view, then click the exact spot to drop a pin. Fill "
+               "in the form under the map and save. Saved spots stay put when you switch layers.")
+    fmap = _make_map(view["center"], view["zoom"], spots=spots, catches=catches, pending=pending)
+    out = st_folium(fmap, center=view["center"], zoom=view["zoom"], height=580,
+                    use_container_width=True, key="spot_map",
+                    returned_objects=["last_clicked", "center", "zoom"])
+    _legend()
+    if out:
+        if out.get("center"):
+            view["center"] = (out["center"]["lat"], out["center"]["lng"])
+        if out.get("zoom"):
+            view["zoom"] = out["zoom"]
+        lc = out.get("last_clicked")
+        if lc and (lc["lat"], lc["lng"]) != st.session_state.get("_click_seen"):
+            st.session_state["_click_seen"] = (lc["lat"], lc["lng"])
+            st.session_state["pending_pin"] = (lc["lat"], lc["lng"])
+            st.rerun()
+
+    if pending:
+        lat, lon = pending
+        st.markdown(f"**New spot at {lat:.5f}, {lon:.5f}**")
+        c1, c2 = st.columns(2)
+        stype = c1.selectbox("Structure type", structure.STRUCTURE_NAMES + ["Other"],
+                             key=f"ns_type_{pn}")
+        name = c2.text_input("Name (optional)", placeholder="e.g. Chester Island south point",
+                             key=f"ns_name_{pn}")
+        c3, c4 = st.columns(2)
+        faces = c3.selectbox("Which way does this edge or shoreline face? (optional)", FACES,
+                             key=f"ns_faces_{pn}",
+                             help="Lets the app know if wind blows onto it or it is sheltered.")
+        notes = c4.text_input("Notes (optional)", key=f"ns_notes_{pn}")
+        b1, b2, _ = st.columns([1, 1, 4])
+        if b1.button("Save spot", type="primary", key=f"ns_save_{pn}"):
+            if stype == "Other":
+                stype = "Other"
+            catchlog.add_spot(name=name.strip(), structure=stype, lat=lat, lon=lon,
+                              faces=None if faces == "Unknown" else faces, notes=notes.strip())
+            st.session_state.update(pending_pin=None, pin_n=pn + 1,
+                                    saved_msg="Spot saved.")
+            st.rerun()
+        if b2.button("Cancel", key=f"ns_cancel_{pn}"):
+            st.session_state.update(pending_pin=None, pin_n=pn + 1)
+            st.rerun()
+
+    if spots:
+        with st.expander(f"Manage marked spots ({len(spots)})"):
+            st.dataframe(
+                [{"ID": s["id"], "Name": s["name"], "Structure": s["structure"],
+                  "Faces": s["faces"] or "", "Lat": round(s["lat"], 5), "Lon": round(s["lon"], 5),
+                  "Notes": s["notes"]} for s in spots],
+                hide_index=True, width="stretch")
+            did = st.selectbox("Delete a spot", [None] + [s["id"] for s in spots],
+                               format_func=lambda x: "choose..." if x is None else f"#{x}",
+                               key="del_spot")
+            if did is not None and st.button("Delete spot"):
+                catchlog.delete_spot(int(did))
+                st.rerun()
+
+
+# ===================================================================== log a catch
 def _build_draft(raw: bytes | None) -> dict[str, Any]:
-    last = st.session_state.get("last_loc") or (
-        st.session_state.get("lat", DEFAULT_LAT), st.session_state.get("lon", DEFAULT_LON))
-    d: dict[str, Any] = {"lat": last[0], "lon": last[1], "loc_src": "last catch / current search location",
+    last = st.session_state.get("last_loc", (DEFAULT_LAT, DEFAULT_LON))
+    d: dict[str, Any] = {"lat": last[0], "lon": last[1], "loc_src": "last used / default location",
                          "when_utc": datetime.now(timezone.utc), "time_src": "now",
                          "ai": None, "jpeg": None, "error": None}
     if raw is None:
@@ -68,13 +187,7 @@ def _build_draft(raw: bytes | None) -> dict[str, Any]:
     return d
 
 
-def _forget_widgets(sid: str) -> None:
-    """Drop this draft's widget state so the next catch starts from fresh defaults."""
-    for k in [k for k in st.session_state if str(k).endswith(f"_{sid}")]:
-        del st.session_state[k]
-
-
-def _log_form() -> None:
+def _log_tab() -> None:
     tz, tz_name = viewer_tz()
     n = st.session_state.get("up_n", 0)
     up = st.file_uploader("Photo of your catch", type=["jpg", "jpeg", "png", "webp", "heic"],
@@ -99,30 +212,26 @@ def _log_form() -> None:
     if d["jpeg"]:
         st.image(d["jpeg"], width=320)
 
-    # ---- species ----
     ai = d["ai"] or {}
     names = list(SPECIES_DB) + ["Other"]
-    targets = st.session_state.get("target_species") or [names[0]]
     default_sp = ai.get("species") if ai.get("species") in names else st.session_state.get(
-        "last_species", targets[0])
+        "last_species", names[0])
     if default_sp not in names:
         default_sp = names[0]
     sp = st.selectbox("Species", names, index=names.index(default_sp), key=f"sp_{sid}")
-    sp_other = st.text_input("Species name", value=str(ai.get("other_name") or ""),
+    sp_other = st.text_input("Species name", value=ai.get("other_name") or "",
                              key=f"spo_{sid}") if sp == "Other" else ""
     if "error" in ai:
         st.caption(f"Species suggestion unavailable ({ai['error']}). Pick it by hand.")
     elif ai:
         st.caption(f"Suggested from the photo: {ai.get('species')} "
-                   f"(confidence {_num(ai.get('confidence')):.0%}). {ai.get('note') or ''} "
-                   "Please confirm. The photo (without its location data) was sent to the "
-                   "Anthropic API for this suggestion.")
+                   f"(confidence {float(ai.get('confidence') or 0):.0%}). {ai.get('note') or ''} "
+                   "Please confirm.")
     elif d["jpeg"]:
         st.caption("Set ANTHROPIC_API_KEY to get a species suggestion from the photo.")
-    water_type = water_type_of(sp) or st.radio(
+    water_type = SPECIES_DB[sp].category if sp in SPECIES_DB else st.radio(
         "Water type", ["Saltwater", "Freshwater"], horizontal=True, key=f"wt_{sid}")
 
-    # ---- when ----
     local = d["when_utc"].astimezone(tz)
     c1, c2 = st.columns(2)
     day = c1.date_input("Date caught", value=local.date(), key=f"d_{sid}")
@@ -134,28 +243,24 @@ def _log_form() -> None:
         st.warning("That time is in the future; using now.")
         when_utc = datetime.now(timezone.utc)
 
-    # ---- where ----
-    st.session_state.setdefault(f"lat_{sid}", float(d["lat"]))
-    st.session_state.setdefault(f"lon_{sid}", float(d["lon"]))
     if st.checkbox("Use my current GPS location instead", key=f"gps_{sid}"):
-        loc = get_geolocation(component_key=f"geo_{sid}")
+        loc = get_geolocation()
         co = (loc or {}).get("coords") if isinstance(loc, dict) else None
-        if co and "latitude" in co and "longitude" in co:
-            fix = (round(float(co["latitude"]), 5), round(float(co["longitude"]), 5))
-            if d.get("gps_fix") != fix:  # apply each new fix once, so manual edits stick
-                d["gps_fix"] = fix
-                st.session_state[f"lat_{sid}"], st.session_state[f"lon_{sid}"] = fix
-                d["loc_src"] = "browser GPS"
+        if co and "latitude" in co:
+            st.session_state[f"lat_{sid}"], st.session_state[f"lon_{sid}"] = (
+                float(co["latitude"]), float(co["longitude"]))
+            d["loc_src"] = "browser GPS"
         else:
             st.info("Waiting for browser location permission...")
     l1, l2 = st.columns(2)
-    lat = l1.number_input("Latitude", -90.0, 90.0, step=0.0001, format="%.5f", key=f"lat_{sid}")
-    lon = l2.number_input("Longitude", -180.0, 180.0, step=0.0001, format="%.5f", key=f"lon_{sid}")
+    lat = l1.number_input("Latitude", -90.0, 90.0, float(d["lat"]), 0.0001, format="%.5f",
+                          key=f"lat_{sid}")
+    lon = l2.number_input("Longitude", -180.0, 180.0, float(d["lon"]), 0.0001, format="%.5f",
+                          key=f"lon_{sid}")
     st.caption(f"Location source: {d['loc_src']}."
                + (" The photo had no GPS data, so check this is the spot where you caught it."
                   if d["loc_src"].startswith("last") else ""))
 
-    # ---- what you fill in ----
     st.markdown("**Bait / lure (the part only you know)**")
     b1, b2, b3 = st.columns(3)
     bait_type = b1.selectbox("Type", BAIT_TYPES, key=f"bt_{sid}")
@@ -164,133 +269,182 @@ def _log_form() -> None:
     color = b3.text_input("Color", placeholder="e.g. new penny, chartreuse", key=f"bc_{sid}")
     e1, e2 = st.columns(2)
     length = e1.number_input("Length (in), optional", 0.0, 200.0,
-                             min(200.0, max(0.0, _num(ai.get("length_in")))), 0.5,
-                             key=f"len_{sid}")
+                             float(ai.get("length_in") or 0.0), 0.5, key=f"len_{sid}")
     use_wt = e2.checkbox("I measured the water temperature", key=f"uwt_{sid}")
-    wt = st.number_input("Water temp (°F)", 30.0, 100.0, 70.0, 0.5, key=f"wtv_{sid}") if use_wt else None
+    wt = st.number_input("Water temp (°F)", 30.0, 100.0, 70.0, 0.5,
+                         key=f"wtv_{sid}") if use_wt else None
     notes = st.text_input("Notes, optional", key=f"nt_{sid}")
 
-    # ---- auto conditions preview ----
-    snap = _snap(round(lat, 4), round(lon, 4), when_utc, wt, water_type == "Saltwater")
-    weather_ok = not any(e.startswith(("weather", "astro")) for e in snap["errors"])
+    is_salt = water_type == "Saltwater"
+    snap = _snap(round(lat, 4), round(lon, 4), when_utc.isoformat(), wt, is_salt)
     with st.expander("Conditions that will be saved with this catch", expanded=True):
         st.write(learn.describe(snap["features"]))
         if snap["errors"]:
-            st.caption("Unavailable: " + ", ".join(snap["errors"]) + ". These are left blank, "
-                       "not guessed. Reload the page to retry.")
+            st.caption("Unavailable: " + ", ".join(snap["errors"])
+                       + ". These are left blank, not guessed.")
         st.caption("Sources: " + "; ".join(f"{k}: {v}" for k, v in snap["sources"].items()))
-    if not weather_ok:
-        st.warning("The weather lookup failed, so this catch cannot be saved yet. A catch "
-                   "saved without conditions can't teach the spot finder anything. "
-                   "Change a field or reload to retry.")
 
-    if st.button("Save catch", type="primary", key=f"save_{sid}", disabled=not weather_ok):
+    if st.button("Save catch", type="primary", key=f"save_{sid}"):
         species_final = (sp_other.strip() or "Other") if sp == "Other" else sp
         cid = catchlog.add_catch(
             caught_at=when_utc, lat=lat, lon=lon, species=species_final, water_type=water_type,
             bait_type=bait_type, bait_name=bait_name.strip(), color=color.strip(),
             length_in=length or None, notes=notes.strip(), conditions=snap["features"],
             sources={**snap["sources"], "location": d["loc_src"], "time": d["time_src"],
-                     "species": "AI suggestion, user confirmed" if ai and "error" not in ai else "user"},
+                     "species": "AI suggestion, user confirmed" if ai and "error" not in ai
+                     else "user"},
             jpeg=d["jpeg"],
         )
         st.session_state.update(last_loc=(lat, lon), last_species=sp, up_n=n + 1)
         st.session_state.pop("manual_log", None)
         drafts.pop(sid, None)
-        _forget_widgets(sid)
         st.session_state["saved_msg"] = f"Saved catch #{cid}."
         st.rerun()
 
 
-def _history() -> None:
+# ===================================================================== today's best
+def _rec_tab() -> None:
+    catches, spots = catchlog.list_catches(), catchlog.list_spots()
+    if not catches and not spots:
+        st.info("Mark some spots on the map and log a few catches; recommendations appear here.")
+        return
+    clat, clon = _home(spots, catches)
+
+    c1, c2, c3 = st.columns(3)
+    sp_opts = ["Any"] + sorted({c["species"] for c in catches})
+    sp = c1.selectbox("Target species (for catch history)", sp_opts, key="rec_sp")
+    clarity = c2.selectbox("Water clarity today", ["Clear", "Stained / Choppy"], key="rec_clarity")
+    radius = c3.slider("Only within (NM)", 5, 300, 50, key="rec_rad")
+
+    pool = [c for c in catches if sp == "Any" or c["species"] == sp]
+    salt = any(c["water_type"] == "Saltwater" for c in catches) or bool(spots)
+    hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    with st.spinner("Checking current conditions..."):
+        snap = _snap(round(clat, 2), round(clon, 2), hour.isoformat(), None, salt)
+    cur = snap["features"]
+    st.markdown(f"**Conditions now** (near {clat:.2f}, {clon:.2f}): {learn.describe(cur)}")
+    if snap["errors"]:
+        st.caption("Unavailable right now: " + ", ".join(snap["errors"]))
+
+    # ---- 1. marked spots ----
+    near_spots = [s for s in spots
+                  if learn._hav_nm(clat, clon, s["lat"], s["lon"]) <= radius]
+    st.subheader("Your marked spots, ranked for today")
+    if not near_spots:
+        st.info("No marked spots in this area yet. Add some on the 'Map & spots' tab.")
+    else:
+        ranked = structure.rank_spots(near_spots, pool, cur, clarity)
+        scores = {r["spot"]["id"]: r["score"] for r in ranked}
+        fmap = _make_map((clat, clon), 11, spots=near_spots, catches=pool, scores=scores, fit=True)
+        st_folium(fmap, height=480, use_container_width=True, key="rec_map", returned_objects=[])
+        st.caption("Green 65+, orange 45+, gray below. Blue dots are your catches. The score "
+                   "blends fishing rules of thumb for each structure type with how your own "
+                   "catches near that spot match today's conditions.")
+        for i, r in enumerate(ranked[:8], start=1):
+            s = r["spot"]
+            title = s["name"] or s["structure"]
+            with st.expander(f"#{i}  {title}  ·  {r['score']}  ·  {s['structure']}",
+                             expanded=(i <= 2)):
+                if r["pros"]:
+                    st.markdown("**Working for it today:** " + "; ".join(r["pros"]))
+                if r["cons"]:
+                    st.markdown("**Working against it:** " + "; ".join(r["cons"]))
+                if r["n_near"]:
+                    st.markdown(
+                        f"**Your history here:** {r['n_near']} catches within about 0.25 NM, "
+                        f"{r['n_similar']} in conditions like today's "
+                        f"(history score {r['learned_score']}, rules score {r['rule_score']}).")
+                    if r["baits"]:
+                        st.markdown("**Worked in similar conditions:** " + "; ".join(r["baits"]))
+                else:
+                    st.caption("No catches logged here yet, so this is the rules score only.")
+                st.caption(f"{s['lat']:.5f}, {s['lon']:.5f}")
+
+    # ---- 2. general structure for today ----
+    st.subheader("What to look for today")
+    for r in structure.rank_types(cur, clarity)[:5]:
+        with st.expander(f"{r['name']}  ·  {r['score']}", expanded=False):
+            st.write(r["look"])
+            if r["pros"]:
+                st.markdown("**Why today:** " + "; ".join(r["pros"]))
+            if r["cons"]:
+                st.markdown("**Watch out:** " + "; ".join(r["cons"]))
+    st.caption("These are rule-of-thumb scores from tide stage, spring/neap flow, wind, water "
+               "temp and light. They have not been verified against your water, and the app "
+               "has no depth, shoreline or current-speed data. Your own catch history is what "
+               "makes the spot ranking smarter over time.")
+
+    # ---- 3. catch hotspots ----
+    if pool:
+        st.subheader("Where you have actually caught fish")
+        recs = learn.recommend(catches, cur, species=None if sp == "Any" else sp,
+                               center=(clat, clon), max_dist_nm=float(radius))
+        for i, r in enumerate(recs[:5], start=1):
+            bc = r["best_catch"]
+            with st.expander(f"#{i}  score {r['score']}  ·  {r['n_catches']} catches, "
+                             f"{r['n_similar']} in similar conditions  ·  confidence "
+                             f"{r['confidence']}", expanded=False):
+                st.write(f"{r['lat']:.4f}, {r['lon']:.4f}. Species: "
+                         + ", ".join(f"{k} ×{v}" for k, v in r["species"].items()))
+                if r["why"]:
+                    st.markdown(f"**Closest past catch** ({bc['caught_dt']:%b %d, %Y}, match "
+                                f"{r['best_similarity']:.0%}):")
+                    for line in r["why"]:
+                        st.markdown(f"- {line}")
+                if r["top_baits"]:
+                    st.markdown("**What worked:** " + "; ".join(b for b, _ in r["top_baits"]))
+
+
+# ===================================================================== history
+def _hist_tab() -> None:
     catches = catchlog.list_catches()
-    if True:  # (nested expanders are not allowed, so this is a plain section)
-        st.markdown("**Backup and restore**")
-        st.download_button("Download backup (CSV)", catchlog.export_csv(),
-                           file_name="catches_backup.csv", mime="text/csv",
-                           disabled=not catches, key="bk_dl")
-        st.caption("Photos are not in the backup. Hosted apps often lose local files on "
-                   "restart, so download one now and then.")
-        up = st.file_uploader("Restore from a backup CSV", type=["csv"], key="bk_up")
-        if up is not None:
-            sig = (up.name, up.size)
-            if st.session_state.get("bk_done") != sig:
-                st.session_state["bk_done"] = sig
-                try:
-                    added, skipped = catchlog.import_csv(up.getvalue())
-                    st.success(f"Added {added} catch(es); skipped {skipped} duplicate or invalid row(s).")
-                    if added:
-                        catches = catchlog.list_catches()
-                except Exception as e:
-                    st.error(f"Could not read that file ({type(e).__name__}).")
     if not catches:
         st.info("Nothing logged yet.")
         return
     tz, _ = viewer_tz()
-    st.dataframe(
-        [{"ID": c["id"], "When": f"{c['caught_dt'].astimezone(tz):%Y-%m-%d %H:%M}",
-          "Species": c["species"], "Length (in)": c["length_in"], "Bait": c["bait_name"] or c["bait_type"],
-          "Color": c["color"], "Lat": round(c["lat"], 4), "Lon": round(c["lon"], 4),
-          "Conditions": learn.describe(c["conditions"])} for c in catches],
-        hide_index=True, width="stretch",
-    )
+    rows = [{"ID": c["id"], "When": f"{c['caught_dt'].astimezone(tz):%Y-%m-%d %H:%M}",
+             "Species": c["species"], "Length (in)": c["length_in"],
+             "Bait": c["bait_name"] or c["bait_type"], "Color": c["color"],
+             "Lat": round(c["lat"], 5), "Lon": round(c["lon"], 5),
+             "Conditions": learn.describe(c["conditions"])} for c in catches]
+    st.dataframe(rows, hide_index=True, width="stretch")
 
-    by_id = {c["id"]: c for c in catches}
-    sel = st.selectbox("Edit or delete a catch", [None] + list(by_id),
-                       format_func=lambda x: "choose..." if x is None else
-                       f"#{x}  {by_id[x]['caught_dt'].astimezone(tz):%Y-%m-%d}  {by_id[x]['species']}",
-                       key="hist_sel")
-    if sel is None:
-        return
-    c = by_id[sel]
-    left, right = st.columns([1, 2])
-    with left:
-        if c["photo_path"]:
-            try:
-                st.image(c["photo_path"], width=240)
-            except Exception:
-                st.caption("Photo file not found.")
-        if st.button("Delete this catch", key=f"del_{sel}"):
-            catchlog.delete_catch(int(sel))
-            st.session_state.pop("hist_sel", None)
-            st.rerun()
-    with right, st.form(f"edit_{sel}"):
-        st.caption("Location, time and conditions stay as captured. Fix the parts you typed.")
-        names = list(SPECIES_DB) + ["Other"]
-        cur_sp = c["species"] if c["species"] in names else "Other"
-        e_sp = st.selectbox("Species", names, index=names.index(cur_sp))
-        e_other = st.text_input("Species name (if Other)",
-                                value="" if c["species"] in names else c["species"])
-        cur_bt = c["bait_type"] or "Other"
-        types = BAIT_TYPES if cur_bt in BAIT_TYPES else [cur_bt] + BAIT_TYPES
-        e_bt = st.selectbox("Bait type", types, index=types.index(cur_bt))
-        e_bn = st.text_input("Bait name / size", value=c["bait_name"] or "")
-        e_col = st.text_input("Color", value=c["color"] or "")
-        e_len = st.number_input("Length (in), 0 = unknown", 0.0, 200.0, _num(c["length_in"]), 0.5)
-        e_notes = st.text_input("Notes", value=c["notes"] or "")
-        if st.form_submit_button("Save changes", type="primary"):
-            sp_final = (e_other.strip() or "Other") if e_sp == "Other" else e_sp
-            catchlog.update_catch(
-                int(sel), species=sp_final,
-                water_type=water_type_of(sp_final) or c["water_type"],
-                bait_type=e_bt, bait_name=e_bn.strip(), color=e_col.strip(),
-                length_in=e_len or None, notes=e_notes.strip())
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=list(rows[0]))
+    w.writeheader()
+    w.writerows(rows)
+    st.download_button("Download catches as CSV (backup)", buf.getvalue(), "catches.csv",
+                       "text/csv")
+
+    pick = st.selectbox("View photo / delete a catch", [None] + [c["id"] for c in catches],
+                        format_func=lambda x: "choose..." if x is None else f"#{x}",
+                        key="hist_pick")
+    if pick is not None:
+        img = catchlog.get_photo(int(pick))
+        if img:
+            st.image(img, width=360)
+        else:
+            st.caption("No photo saved for this catch.")
+        if st.button("Delete this catch"):
+            catchlog.delete_catch(int(pick))
             st.rerun()
 
 
-def render_log_section() -> None:
-    """Catch logging on the main page: one expander, photo fills in the rest."""
+def render_catch_page() -> None:
+    st.title("Catch Log & Learned Spots")
+    if catchlog.backend() == "sqlite":
+        st.warning("Saving to a local file. On a cloud host this is erased whenever the app "
+                   "restarts. Set DATABASE_URL to a hosted Postgres database to keep your "
+                   "catches, photos and spots permanently.")
     if msg := st.session_state.pop("saved_msg", None):
         st.success(msg)
-    with st.expander("Log a catch from a photo (location, time, weather and tide fill in "
-                     "automatically)", expanded=False):
-        _log_form()
-
-
-def render_history_section() -> None:
-    """Catch history: view, edit, delete, back up. Shown even when empty so a backup can
-    be restored."""
-    n = len(catchlog.list_catches())
-    with st.expander(f"Logged catch history ({n} catches): view, edit, delete, backup",
-                     expanded=False):
-        _history()
+    t_log, t_map, t_rec, t_hist = st.tabs(
+        ["Log a catch", "Map & spots", "Today's best", "Catch history"])
+    with t_log:
+        _log_tab()
+    with t_map:
+        _spots_tab()
+    with t_rec:
+        _rec_tab()
+    with t_hist:
+        _hist_tab()

@@ -1,182 +1,150 @@
-"""SQLite storage for logged catches. Each catch keeps the conditions snapshot taken at
-catch time (JSON), so the learning code never has to re-fetch history."""
+"""Storage for catches (with photos) and marked spots.
+
+Persistence: set DATABASE_URL (env var or Streamlit secret) to a hosted Postgres database
+(Neon, Supabase, etc.) and everything survives restarts and redeploys. Without it the app
+falls back to a local SQLite file, which a cloud host WIPES on restart. backend() tells the UI
+which one is in use so it can warn.
+
+Photos are stored in the database itself (about 200-400 KB each after resizing), so no
+separate file storage is needed.
+"""
 from __future__ import annotations
 
-import csv
-import io
 import json
 import os
-import sqlite3
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
-DB_PATH = Path(os.environ.get("FISHING_DB", "data/catches.db"))
-PHOTO_DIR = DB_PATH.parent / "photos"
+from sqlalchemy import (Column, Float, Integer, LargeBinary, MetaData, String, Table, Text,
+                        create_engine, delete, insert, select)
 
-EDITABLE = ("species", "water_type", "bait_type", "bait_name", "color", "length_in", "notes")
-EXPORT_COLS = ["caught_at", "lat", "lon", "species", "water_type", "bait_type", "bait_name",
-               "color", "length_in", "notes", "conditions", "sources"]
+SQLITE_PATH = Path(os.environ.get("FISHING_DB", "data/fishing.db"))
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS catches (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    caught_at   TEXT NOT NULL,          -- ISO 8601, UTC
-    lat         REAL NOT NULL,
-    lon         REAL NOT NULL,
-    species     TEXT NOT NULL,
-    water_type  TEXT,                   -- Saltwater / Freshwater
-    bait_type   TEXT,
-    bait_name   TEXT,
-    color       TEXT,
-    length_in   REAL,
-    notes       TEXT,
-    photo_path  TEXT,
-    conditions  TEXT NOT NULL,          -- JSON feature dict (see history_weather.snapshot)
-    sources     TEXT,                   -- JSON: where location/time/species/weather came from
-    created_at  TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_catches_species ON catches(species);
-"""
+_meta = MetaData()
+catches = Table(
+    "catch_log", _meta,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("caught_at", String(40), nullable=False),     # ISO 8601, UTC
+    Column("lat", Float, nullable=False),
+    Column("lon", Float, nullable=False),
+    Column("species", String(120), nullable=False),
+    Column("water_type", String(20)),
+    Column("bait_type", String(80)),
+    Column("bait_name", String(200)),
+    Column("color", String(120)),
+    Column("length_in", Float),
+    Column("notes", Text),
+    Column("photo", LargeBinary),                         # resized JPEG bytes
+    Column("conditions", Text, nullable=False),           # JSON snapshot at catch time
+    Column("sources", Text),
+    Column("created_at", String(40), nullable=False),
+)
+spots = Table(
+    "marked_spots", _meta,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("name", String(200)),
+    Column("structure", String(120), nullable=False),
+    Column("lat", Float, nullable=False),
+    Column("lon", Float, nullable=False),
+    Column("faces", String(4)),                           # compass side the edge faces, or NULL
+    Column("notes", Text),
+    Column("created_at", String(40), nullable=False),
+)
 
-
-@contextmanager
-def _conn() -> Iterator[sqlite3.Connection]:
-    """Open, commit on success / roll back on error, and always close. (sqlite3's own
-    `with conn:` commits but never closes, which leaks a file handle per call.)"""
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(DB_PATH, timeout=10)
-    c.row_factory = sqlite3.Row
-    try:
-        c.executescript(_SCHEMA)
-        with c:
-            yield c
-    finally:
-        c.close()
+_engine = None
 
 
+def _url() -> str:
+    url = os.environ.get("DATABASE_URL")
+    if not url:
+        try:
+            import streamlit as st
+
+            url = st.secrets.get("DATABASE_URL")
+        except Exception:
+            url = None
+    if not url:
+        SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        return f"sqlite:///{SQLITE_PATH}"
+    for old in ("postgres://", "postgresql://"):
+        if url.startswith(old):
+            return "postgresql+psycopg2://" + url[len(old):]
+    return url
+
+
+def engine():
+    global _engine
+    if _engine is None:
+        _engine = create_engine(_url(), pool_pre_ping=True, pool_recycle=300)
+        _meta.create_all(_engine)
+    return _engine
+
+
+def backend() -> str:
+    return "sqlite" if engine().dialect.name == "sqlite" else "postgres"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# ---------------------------------------------------------------- catches
 def add_catch(
-    *,
-    caught_at: datetime,
-    lat: float,
-    lon: float,
-    species: str,
-    water_type: str,
-    bait_type: str,
-    bait_name: str,
-    color: str,
-    length_in: float | None,
-    notes: str,
-    conditions: dict[str, Any],
-    sources: dict[str, Any],
-    jpeg: bytes | None = None,
+    *, caught_at: datetime, lat: float, lon: float, species: str, water_type: str,
+    bait_type: str, bait_name: str, color: str, length_in: float | None, notes: str,
+    conditions: dict[str, Any], sources: dict[str, Any], jpeg: bytes | None = None,
 ) -> int:
-    with _conn() as c:
-        cur = c.execute(
-            """INSERT INTO catches (caught_at, lat, lon, species, water_type, bait_type,
-               bait_name, color, length_in, notes, conditions, sources, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                caught_at.astimezone(timezone.utc).isoformat(),
-                lat, lon, species, water_type, bait_type, bait_name, color, length_in, notes,
-                json.dumps(conditions), json.dumps(sources),
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
-        cid = int(cur.lastrowid)
-        if jpeg:
-            PHOTO_DIR.mkdir(parents=True, exist_ok=True)
-            path = PHOTO_DIR / f"{cid}.jpg"
-            path.write_bytes(jpeg)
-            c.execute("UPDATE catches SET photo_path=? WHERE id=?", (str(path), cid))
-    return cid
+    with engine().begin() as c:
+        res = c.execute(insert(catches).values(
+            caught_at=caught_at.astimezone(timezone.utc).isoformat(), lat=lat, lon=lon,
+            species=species, water_type=water_type, bait_type=bait_type, bait_name=bait_name,
+            color=color, length_in=length_in, notes=notes, photo=jpeg,
+            conditions=json.dumps(conditions), sources=json.dumps(sources), created_at=_now(),
+        ))
+        return int(res.inserted_primary_key[0])
 
 
 def list_catches(species: str | None = None) -> list[dict[str, Any]]:
-    q, args = "SELECT * FROM catches", ()
+    cols = [col for col in catches.c if col.name != "photo"]   # keep blobs out of the list
+    q = select(*cols).order_by(catches.c.caught_at.desc())
     if species:
-        q, args = q + " WHERE species=?", (species,)
-    with _conn() as c:
-        rows = c.execute(q + " ORDER BY caught_at DESC", args).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
+        q = q.where(catches.c.species == species)
+    with engine().connect() as c:
+        rows = [dict(r._mapping) for r in c.execute(q)]
+    for d in rows:
         d["conditions"] = json.loads(d["conditions"] or "{}")
         d["sources"] = json.loads(d["sources"] or "{}")
         d["caught_dt"] = datetime.fromisoformat(d["caught_at"])
-        out.append(d)
-    return out
+    return rows
+
+
+def get_photo(catch_id: int) -> bytes | None:
+    with engine().connect() as c:
+        row = c.execute(select(catches.c.photo).where(catches.c.id == catch_id)).first()
+    return bytes(row[0]) if row and row[0] else None
 
 
 def delete_catch(catch_id: int) -> None:
-    with _conn() as c:
-        row = c.execute("SELECT photo_path FROM catches WHERE id=?", (catch_id,)).fetchone()
-        c.execute("DELETE FROM catches WHERE id=?", (catch_id,))
-    if row and row["photo_path"]:
-        p = Path(row["photo_path"])
-        if p.resolve().parent == PHOTO_DIR.resolve():  # only ever delete our own photos
-            p.unlink(missing_ok=True)
+    with engine().begin() as c:
+        c.execute(delete(catches).where(catches.c.id == catch_id))
 
 
-def update_catch(catch_id: int, **fields: Any) -> None:
-    """Edit the parts only the angler knows. Conditions and location stay as captured."""
-    bad = set(fields) - set(EDITABLE)
-    if bad:
-        raise ValueError(f"cannot edit: {sorted(bad)}")
-    if not fields:
-        return
-    sets = ", ".join(f"{k}=?" for k in fields)
-    with _conn() as c:
-        c.execute(f"UPDATE catches SET {sets} WHERE id=?", (*fields.values(), catch_id))
+# ---------------------------------------------------------------- marked spots
+def add_spot(*, name: str, structure: str, lat: float, lon: float,
+             faces: str | None, notes: str) -> int:
+    with engine().begin() as c:
+        res = c.execute(insert(spots).values(
+            name=name, structure=structure, lat=lat, lon=lon, faces=faces, notes=notes,
+            created_at=_now()))
+        return int(res.inserted_primary_key[0])
 
 
-def export_csv() -> bytes:
-    """Backup of every catch (photos are not included). Round-trips through import_csv."""
-    buf = io.StringIO()
-    w = csv.DictWriter(buf, fieldnames=EXPORT_COLS)
-    w.writeheader()
-    with _conn() as c:
-        for r in c.execute("SELECT * FROM catches ORDER BY caught_at"):
-            w.writerow({k: r[k] for k in EXPORT_COLS})
-    return buf.getvalue().encode("utf-8")
+def list_spots() -> list[dict[str, Any]]:
+    with engine().connect() as c:
+        return [dict(r._mapping) for r in c.execute(select(spots).order_by(spots.c.id))]
 
 
-def import_csv(data: bytes) -> tuple[int, int]:
-    """Merge a backup made by export_csv. Returns (added, skipped_duplicates or invalid).
-    A row is a duplicate if time, place and species already exist."""
-    rows = csv.DictReader(io.StringIO(data.decode("utf-8-sig")))
-    added = skipped = 0
-    with _conn() as c:
-        seen = {(r["caught_at"], round(r["lat"], 5), round(r["lon"], 5), r["species"])
-                for r in c.execute("SELECT caught_at, lat, lon, species FROM catches")}
-        for r in rows:
-            try:
-                when = datetime.fromisoformat(r["caught_at"])
-                if when.tzinfo is None:
-                    when = when.replace(tzinfo=timezone.utc)
-                when_s = when.astimezone(timezone.utc).isoformat()
-                lat, lon = float(r["lat"]), float(r["lon"])
-                if not (-90 <= lat <= 90 and -180 <= lon <= 180) or not r["species"].strip():
-                    raise ValueError("bad row")
-                cond = json.loads(r.get("conditions") or "{}")
-                srcs = json.loads(r.get("sources") or "{}")
-                length = float(r["length_in"]) if r.get("length_in") else None
-            except (KeyError, ValueError, TypeError):
-                skipped += 1
-                continue
-            key = (when_s, round(lat, 5), round(lon, 5), r["species"])
-            if key in seen:
-                skipped += 1
-                continue
-            seen.add(key)
-            c.execute(
-                """INSERT INTO catches (caught_at, lat, lon, species, water_type, bait_type,
-                   bait_name, color, length_in, notes, conditions, sources, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (when_s, lat, lon, r["species"], r.get("water_type"), r.get("bait_type"),
-                 r.get("bait_name"), r.get("color"), length, r.get("notes"),
-                 json.dumps(cond), json.dumps(srcs), datetime.now(timezone.utc).isoformat()),
-            )
-            added += 1
-    return added, skipped
+def delete_spot(spot_id: int) -> None:
+    with engine().begin() as c:
+        c.execute(delete(spots).where(spots.c.id == spot_id))
