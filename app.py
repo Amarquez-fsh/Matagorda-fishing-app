@@ -13,7 +13,7 @@ from streamlit_js_eval import get_geolocation
 
 from fishing import net
 from fishing.astro import moon_phase_name, suggest_light_window, suggest_tide_cycle, sun_summary
-from fishing.catch_ui import render_catch_page, render_saved_map
+from fishing.catch_ui import render_action_buttons, render_catch_page, render_saved_map
 from fishing.constants import DEFAULT_LAT, DEFAULT_LON, LIGHT_WINDOWS, MOON_PHASES, TIDE_CYCLES, WEATHER_PROVIDER
 from fishing.forecast import WINDOWS, best_times, hourly_feeding, window_summary
 from fishing.formatting import fmt_duration, fmt_hour, fmt_local, fmt_or_unavail, viewer_tz
@@ -239,7 +239,7 @@ def forecast_section(
 def main() -> None:
     # ---- page switch: conditions & forecast (below) vs. catch log ----------
     page = st.sidebar.radio(
-        "Page", ["Catch log & learned spots", "Conditions & forecast"], key="page"
+        "Page", ["Conditions & forecast", "Catch log & learned spots"], key="page"
     )
     if page.startswith("Catch"):
         for k in _CONDITIONS_KEYS:  # keep the conditions page's settings while away
@@ -254,6 +254,7 @@ def main() -> None:
         "readings and station water temperatures come from NOAA. Spot locations are "
         "condition-scored search zones, not surveyed fish locations or habitat."
     )
+    render_action_buttons()
 
     if "lat" not in st.session_state:
         st.session_state["lat"] = DEFAULT_LAT
