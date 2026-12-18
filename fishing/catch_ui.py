@@ -150,35 +150,6 @@ def _spots_tab() -> None:
             st.session_state.update(pending_pin=None, pin_n=pn + 1)
             st.rerun()
 
-    with st.expander("Mark a spot with your GPS or coordinates (no map click needed)"):
-        if st.checkbox("Use my current GPS location", key=f"gs_gps_{pn}"):
-            loc = get_geolocation()
-            co = (loc or {}).get("coords") if isinstance(loc, dict) else None
-            if co and "latitude" in co:
-                st.session_state[f"gs_lat_{pn}"] = float(co["latitude"])
-                st.session_state[f"gs_lon_{pn}"] = float(co["longitude"])
-            else:
-                st.info("Waiting for browser location permission...")
-        g1, g2 = st.columns(2)
-        glat = g1.number_input("Latitude", -90.0, 90.0, float(view["center"][0]), 0.0001,
-                               format="%.5f", key=f"gs_lat_{pn}")
-        glon = g2.number_input("Longitude", -180.0, 180.0, float(view["center"][1]), 0.0001,
-                               format="%.5f", key=f"gs_lon_{pn}")
-        g3, g4 = st.columns(2)
-        gtype = g3.selectbox("Structure type", structure.STRUCTURE_NAMES + ["Other"],
-                             key=f"gs_type_{pn}")
-        gname = g4.text_input("Name (optional)", key=f"gs_name_{pn}")
-        g5, g6 = st.columns(2)
-        gfaces = g5.selectbox("Which way does this edge face? (optional)", FACES,
-                              key=f"gs_faces_{pn}")
-        gnotes = g6.text_input("Notes (optional)", key=f"gs_notes_{pn}")
-        if st.button("Save spot here", type="primary", key=f"gs_save_{pn}"):
-            catchlog.add_spot(name=gname.strip(), structure=gtype, lat=glat, lon=glon,
-                              faces=None if gfaces == "Unknown" else gfaces,
-                              notes=gnotes.strip())
-            st.session_state.update(pin_n=pn + 1, saved_msg="Spot saved.")
-            st.rerun()
-
     if spots:
         with st.expander(f"Manage marked spots ({len(spots)})"):
             st.dataframe(
@@ -484,6 +455,49 @@ def _rec_tab() -> None:
                     st.markdown("**What worked:** " + "; ".join(b for b, _ in r["top_baits"]))
 
 
+# ===================================================================== add structure
+def _structure_form() -> None:
+    pn = st.session_state.get("pin_n", 0)
+    pending = st.session_state.get("pending_pin")
+    view = st.session_state.get("map_view")
+    base = pending or (view["center"] if view else
+                       st.session_state.get("last_loc", (DEFAULT_LAT, DEFAULT_LON)))
+    tag = f"{pn}_{pending[0]:.5f}_{pending[1]:.5f}" if pending else str(pn)
+
+    st.caption("Choose the structure, then set where it is: use your phone's GPS while you are "
+               "on it, type coordinates, or drop a pin on the Map tab first.")
+    if pending:
+        st.info(f"Using the pin you dropped on the map ({pending[0]:.5f}, {pending[1]:.5f}).")
+    stype = st.selectbox("Structure type", structure.STRUCTURE_NAMES + ["Other"], index=None,
+                         placeholder="Choose a structure type", key=f"as_type_{tag}")
+    if st.checkbox("Use my current GPS location", key=f"as_gps_{tag}"):
+        loc = get_geolocation()
+        co = (loc or {}).get("coords") if isinstance(loc, dict) else None
+        if co and "latitude" in co:
+            st.session_state[f"as_lat_{tag}"] = float(co["latitude"])
+            st.session_state[f"as_lon_{tag}"] = float(co["longitude"])
+        else:
+            st.info("Waiting for browser location permission...")
+    g1, g2 = st.columns(2)
+    lat = g1.number_input("Latitude", -90.0, 90.0, float(base[0]), 0.0001, format="%.5f",
+                          key=f"as_lat_{tag}")
+    lon = g2.number_input("Longitude", -180.0, 180.0, float(base[1]), 0.0001, format="%.5f",
+                          key=f"as_lon_{tag}")
+    g3, g4 = st.columns(2)
+    name = g3.text_input("Name (optional)", placeholder="e.g. Chester Island south point",
+                         key=f"as_name_{tag}")
+    notes = g4.text_input("Notes (optional)", key=f"as_notes_{tag}")
+    faces = st.selectbox("Which way does this edge face? (optional)", FACES, key=f"as_faces_{tag}",
+                         help="Lets the app tell if wind blows onto it or it is sheltered.")
+    if st.button("SAVE STRUCTURE", type="primary", use_container_width=True,
+                 disabled=stype is None, key=f"as_save_{tag}"):
+        catchlog.add_spot(name=name.strip(), structure=stype, lat=lat, lon=lon,
+                          faces=None if faces == "Unknown" else faces, notes=notes.strip())
+        st.session_state.update(pending_pin=None, pin_n=pn + 1,
+                                saved_msg=f"Saved {stype.lower()} at {lat:.5f}, {lon:.5f}.")
+        st.rerun()
+
+
 # ===================================================================== history
 def _hist_tab() -> None:
     catches = catchlog.list_catches()
@@ -544,10 +558,25 @@ def render_catch_page() -> None:
                    "catches, photos and spots permanently.")
     if msg := st.session_state.pop("saved_msg", None):
         st.success(msg)
-    t_log, t_map, t_rec, t_hist = st.tabs(
-        ["Log a catch", "Map & spots", "Today's best", "Catch history"])
-    with t_log:  # always available: photo reading and autofill do not need the database
-        _safe(_log_tab)
+    b1, b2 = st.columns(2)
+    if b1.button("📷  UPLOAD PHOTO", type="primary", use_container_width=True, key="btn_photo"):
+        st.session_state["action"] = "photo"
+    if b2.button("📍  ADD STRUCTURE", type="primary", use_container_width=True, key="btn_struct"):
+        st.session_state["action"] = "structure"
+    action = st.session_state.get("action")
+    if action:
+        with st.container(border=True):
+            if st.button("Close", key="btn_close"):
+                st.session_state["action"] = None
+                st.rerun()
+            if action == "photo":
+                st.subheader("Upload a photo of your catch")
+                _safe(_log_tab)  # photo reading and autofill do not need the database
+            else:
+                st.subheader("Add a structure spot")
+                _safe(_structure_form)
+
+    t_map, t_rec, t_hist = st.tabs(["Map", "Today's best", "Catch history"])
     for tab, fn in ((t_map, _spots_tab), (t_rec, _rec_tab), (t_hist, _hist_tab)):
         with tab:
             if db_ok:
