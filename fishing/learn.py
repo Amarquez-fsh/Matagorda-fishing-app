@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any
 
 from fishing.geo import cardinal
 
@@ -99,7 +99,7 @@ def _hav_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dp, dl = p2 - p1, math.radians(lon2 - lon1)
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * 3440.065 * math.asin(min(1.0, math.sqrt(a)))
+    return 2 * 3440.065 * math.asin(math.sqrt(a))
 
 
 def _bait_label(c: dict[str, Any]) -> str:
@@ -112,17 +112,16 @@ def recommend(
     catches: list[dict[str, Any]],
     current: dict[str, Any],
     *,
-    species: str | Iterable[str] | None = None,
+    species: str | None = None,
     center: tuple[float, float] | None = None,
     max_dist_nm: float | None = None,
     cluster_nm: float = 0.3,
     half_life_days: float = 730.0,
 ) -> list[dict[str, Any]]:
     now = datetime.now(timezone.utc)
-    wanted = None if species is None else {species} if isinstance(species, str) else set(species)
     pool = [
         c for c in catches
-        if (wanted is None or c["species"] in wanted)
+        if (species is None or c["species"] == species)
         and (center is None or max_dist_nm is None
              or _hav_nm(center[0], center[1], c["lat"], c["lon"]) <= max_dist_nm)
     ]

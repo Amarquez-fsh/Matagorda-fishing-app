@@ -8,7 +8,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fishing import net
+import requests
+
 from fishing.astro import moon_phase_name, sun_summary
 
 OM_FORECAST = "https://api.open-meteo.com/v1/forecast"
@@ -19,9 +20,9 @@ WX_VARS = ("temperature_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,"
 
 
 def _get(url: str, params: dict[str, Any]) -> dict[str, Any]:
-    """Cached on success, raises (and so is never cached) on failure. See fishing.net."""
-    return net.get_json(url, tuple(sorted((k, str(v)) for k, v in params.items())),
-                        allow_stale=False)  # never save old data as a catch's conditions
+    r = requests.get(url, params=params, timeout=15)
+    r.raise_for_status()
+    return r.json()
 
 
 def _idx(hourly: dict[str, Any], when_h: datetime) -> int | None:
@@ -50,10 +51,7 @@ def snapshot(
     tide: bool = False,
 ) -> dict[str, Any]:
     """Return {"features": {...}, "sources": {...}, "errors": [...]}.
-    Missing values are None (never defaulted); the learning code skips them.
-
-    `tide=True` means saltwater: it turns on the marine model (sea temperature) and NOAA
-    tides. Requests go through fishing.net, so a failure is never cached and is retried."""
+    Missing values are None (never defaulted); the learning code skips them."""
     now = datetime.now(timezone.utc)
     when_utc = min(when_utc.astimezone(timezone.utc), now)
     when_h = (when_utc + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
@@ -67,8 +65,7 @@ def snapshot(
     try:
         wx = _get(
             OM_FORECAST if age_days <= 80 else OM_ARCHIVE,
-            {"latitude": f"{lat:.4f}", "longitude": f"{lon:.4f}", "hourly": WX_VARS,
-             "timezone": "UTC",
+            {"latitude": lat, "longitude": lon, "hourly": WX_VARS, "timezone": "UTC",
              "temperature_unit": "fahrenheit", "wind_speed_unit": "mph",
              "precipitation_unit": "inch", "start_date": start.isoformat(),
              "end_date": end.isoformat()},
@@ -83,28 +80,23 @@ def snapshot(
         p_now, p_prev = _val(wx, "pressure_msl", i), _val(wx, "pressure_msl", None if i is None else i - 3)
         f["pressure_hpa"] = p_now
         f["pressure_d3"] = None if p_now is None or p_prev is None else round(p_now - p_prev, 2)
-        if f["air_temp_f"] is None and f["wind_mph"] is None:
-            raise LookupError("no data for that hour")
         src["weather"] = "Open-Meteo " + ("model forecast/analysis" if age_days <= 80 else "reanalysis archive")
     except Exception as e:
         errors.append(f"weather: {type(e).__name__}")
 
-    # ---- sea surface temp / waves (model grid cell; saltwater only) ----
-    f["sst_f"], f["wave_m"] = None, None
-    if tide:
-        try:
-            mr = _get(
-                OM_MARINE,
-                {"latitude": f"{lat:.4f}", "longitude": f"{lon:.4f}",
-                 "hourly": "sea_surface_temperature,wave_height", "timezone": "UTC",
-                 "start_date": start.isoformat(), "end_date": end.isoformat()},
-            )["hourly"]
-            i = _idx(mr, when_h)
-            sst_c = _val(mr, "sea_surface_temperature", i)
-            f["sst_f"] = None if sst_c is None else round(sst_c * 9 / 5 + 32, 1)
-            f["wave_m"] = _val(mr, "wave_height", i)
-        except Exception:
-            pass  # open water only; on a coastline cell with no data this is simply blank
+    # ---- sea surface temp / waves (model grid cell; fails inland, which is fine) ----
+    try:
+        mr = _get(
+            OM_MARINE,
+            {"latitude": lat, "longitude": lon, "hourly": "sea_surface_temperature,wave_height",
+             "timezone": "UTC", "start_date": start.isoformat(), "end_date": end.isoformat()},
+        )["hourly"]
+        i = _idx(mr, when_h)
+        sst_c = _val(mr, "sea_surface_temperature", i)
+        f["sst_f"] = None if sst_c is None else round(sst_c * 9 / 5 + 32, 1)
+        f["wave_m"] = _val(mr, "wave_height", i)
+    except Exception:
+        f["sst_f"], f["wave_m"] = None, None
 
     # ---- astronomy ----
     try:
@@ -122,11 +114,7 @@ def snapshot(
         try:
             from fishing.noaa import MAX_MEASURED_TEMP_NM, fetch_noaa
 
-            readings, info, noaa_errs = fetch_noaa(lat, lon, when_h)
-            # "no station within range" is a normal answer, not a failure worth retrying
-            for k in ("noaa-stations", "noaa-tides"):
-                if k in noaa_errs and "beyond the" not in noaa_errs[k]:
-                    errors.append(f"{k}: {noaa_errs[k]}"[:120])
+            readings, info, _errs = fetch_noaa(lat, lon, when_h)
             if info:
                 f["tide_state"], f["tide_cycle"] = info["state"], info["cycle"]
                 src["tide"] = f"NOAA predictions, {info['station_name']}"
