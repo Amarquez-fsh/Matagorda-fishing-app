@@ -150,6 +150,35 @@ def _spots_tab() -> None:
             st.session_state.update(pending_pin=None, pin_n=pn + 1)
             st.rerun()
 
+    with st.expander("Mark a spot with your GPS or coordinates (no map click needed)"):
+        if st.checkbox("Use my current GPS location", key=f"gs_gps_{pn}"):
+            loc = get_geolocation()
+            co = (loc or {}).get("coords") if isinstance(loc, dict) else None
+            if co and "latitude" in co:
+                st.session_state[f"gs_lat_{pn}"] = float(co["latitude"])
+                st.session_state[f"gs_lon_{pn}"] = float(co["longitude"])
+            else:
+                st.info("Waiting for browser location permission...")
+        g1, g2 = st.columns(2)
+        glat = g1.number_input("Latitude", -90.0, 90.0, float(view["center"][0]), 0.0001,
+                               format="%.5f", key=f"gs_lat_{pn}")
+        glon = g2.number_input("Longitude", -180.0, 180.0, float(view["center"][1]), 0.0001,
+                               format="%.5f", key=f"gs_lon_{pn}")
+        g3, g4 = st.columns(2)
+        gtype = g3.selectbox("Structure type", structure.STRUCTURE_NAMES + ["Other"],
+                             key=f"gs_type_{pn}")
+        gname = g4.text_input("Name (optional)", key=f"gs_name_{pn}")
+        g5, g6 = st.columns(2)
+        gfaces = g5.selectbox("Which way does this edge face? (optional)", FACES,
+                              key=f"gs_faces_{pn}")
+        gnotes = g6.text_input("Notes (optional)", key=f"gs_notes_{pn}")
+        if st.button("Save spot here", type="primary", key=f"gs_save_{pn}"):
+            catchlog.add_spot(name=gname.strip(), structure=gtype, lat=glat, lon=glon,
+                              faces=None if gfaces == "Unknown" else gfaces,
+                              notes=gnotes.strip())
+            st.session_state.update(pin_n=pn + 1, saved_msg="Spot saved.")
+            st.rerun()
+
     if spots:
         with st.expander(f"Manage marked spots ({len(spots)})"):
             st.dataframe(
@@ -318,6 +347,10 @@ def _log_tab() -> None:
     wt = st.number_input("Water temp (°F)", 30.0, 100.0, 70.0, 0.5,
                          key=f"wtv_{sid}") if use_wt else None
     notes = st.text_input("Notes, optional", key=f"nt_{sid}")
+    st_opts = ["None / not sure"] + structure.STRUCTURE_NAMES + ["Other"]
+    struct = st.selectbox(
+        "Structure at this spot (optional)", st_opts, key=f"stc_{sid}",
+        help="If you pick one, this location is also saved as a marked structure spot.")
 
     is_salt = water_type == "Saltwater"
     snap = _snap(round(lat, 4), round(lon, 4), when_utc.isoformat(), wt, is_salt)
@@ -339,10 +372,22 @@ def _log_tab() -> None:
                      else "user"},
             jpeg=d["jpeg"],
         )
+        extra = ""
+        if struct != st_opts[0]:
+            try:
+                have = any(x["structure"] == struct
+                           and learn._hav_nm(lat, lon, x["lat"], x["lon"]) <= 0.05
+                           for x in catchlog.list_spots())
+                if not have:
+                    catchlog.add_spot(name=f"{species_final} spot", structure=struct, lat=lat,
+                                      lon=lon, faces=None, notes="Added when logging a catch")
+                    extra = f" Also marked a {struct.lower()} spot there."
+            except Exception as e:
+                extra = f" (The catch saved, but the structure spot did not: {e})"
         st.session_state.update(last_loc=(lat, lon), last_species=sp, up_n=n + 1)
         st.session_state.pop("manual_log", None)
         drafts.pop(sid, None)
-        st.session_state["saved_msg"] = f"Saved catch #{cid}."
+        st.session_state["saved_msg"] = f"Saved catch #{cid}." + extra
         st.rerun()
 
 
@@ -487,7 +532,13 @@ def render_catch_page() -> None:
         if st.button("Run database self-test", key="db_selftest"):
             for label, ok, detail in catchlog.diagnose():
                 (st.success if ok else st.error)(f"{label}: {detail}")
-    if db_ok and backend == "sqlite":
+    fb = catchlog.fallback_reason() if db_ok else None
+    if fb:
+        st.error("Could not reach your Neon database, so the app is saving to TEMPORARY local "
+                 "storage. Everything saved now is erased when the app restarts. Download a "
+                 "CSV backup from the history tab if you want to keep it. Fix DATABASE_URL in "
+                 f"your secrets, then reboot the app.\n\nReason: {fb}")
+    elif db_ok and backend == "sqlite":
         st.warning("Saving to a local file. On a cloud host this is erased whenever the app "
                    "restarts. Set DATABASE_URL to a hosted Postgres database to keep your "
                    "catches, photos and spots permanently.")

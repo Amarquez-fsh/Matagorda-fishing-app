@@ -73,11 +73,32 @@ def _url() -> str:
     return url
 
 
+_fallback_reason: str | None = None
+
+
+def fallback_reason() -> str | None:
+    """Set when the hosted database could not be reached and local storage is in use."""
+    return _fallback_reason
+
+
 def engine():
-    global _engine
-    if _engine is None:
-        eng = create_engine(_url(), pool_pre_ping=True, pool_recycle=300)
-        _meta.create_all(eng)   # if this fails, _engine stays unset so the next call retries
+    """Hosted database if configured and reachable; otherwise a local SQLite file so the app
+    still works. The fallback is TEMPORARY on a cloud host, and the UI says so loudly."""
+    global _engine, _fallback_reason
+    if _engine is not None:
+        return _engine
+    url = _url()
+    try:
+        eng = create_engine(url, pool_pre_ping=True, pool_recycle=300)
+        _meta.create_all(eng)
+        _engine = eng
+    except Exception as e:
+        if url.startswith("sqlite"):
+            raise
+        _fallback_reason = ((str(e).splitlines() or [type(e).__name__])[0])[:300]
+        SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        eng = create_engine(f"sqlite:///{SQLITE_PATH}")
+        _meta.create_all(eng)
         _engine = eng
     return _engine
 
@@ -169,13 +190,18 @@ def diagnose() -> list[tuple[str, bool, str]]:
     except Exception as e:
         return [("DATABASE_URL", False, f"could not be read: {type(e).__name__}: {e}")]
     try:
-        eng = engine()
-        with eng.connect() as c:
+        with engine().connect() as c:
             c.execute(text("SELECT 1"))
-        out.append(("Connect and create tables", True, "ok"))
     except Exception as e:
         first = (str(e).splitlines() or [type(e).__name__])[0]
-        return out + [("Connect and create tables", False, first[:300])]
+        return out + [("Connect", False, first[:300])]
+    if _fallback_reason:
+        return out + [
+            ("Connect to Neon", False, _fallback_reason),
+            ("Currently saving to", False,
+             "a TEMPORARY local file; everything saved now is erased when the app restarts"),
+        ]
+    out.append(("Connect and create tables", True, "ok"))
     try:
         sid = add_spot(name="__selftest__", structure="Other", lat=0.0, lon=0.0,
                        faces=None, notes="")
