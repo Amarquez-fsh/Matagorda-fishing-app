@@ -6,6 +6,7 @@ import csv
 import hashlib
 import html
 import io
+import traceback
 from datetime import datetime, timezone
 from typing import Any
 
@@ -159,6 +160,28 @@ def _spots_tab() -> None:
             if did is not None and st.button("Delete spot"):
                 catchlog.delete_spot(int(did))
                 st.rerun()
+
+
+def render_saved_map(lat: float, lon: float, zoom: int = 11, key: str = "saved_map") -> None:
+    """Satellite map showing ONLY the person's own marked spots and logged catches."""
+    spots, catches = catchlog.list_spots(), catchlog.list_catches()
+    fmap = _make_map((lat, lon), zoom, spots=spots, catches=catches)
+    st_folium(fmap, height=560, use_container_width=True, key=key, returned_objects=[])
+    if not spots and not catches:
+        st.caption("No spots or catches saved yet. Mark spots on the 'Map & spots' tab of the "
+                   "catch log page.")
+    else:
+        st.caption(f"Your {len(spots)} marked spots and {len(catches)} logged catches.")
+
+
+def _safe(fn) -> None:
+    """Run a tab; show the real error (Streamlit hides uncaught ones on hosted apps)."""
+    try:
+        fn()
+    except Exception as e:  # st.rerun() is not an Exception subclass, so it passes through
+        st.error(f"{type(e).__name__}: {e}")
+        with st.expander("Technical details (send this if you ask for help)"):
+            st.code(traceback.format_exc())
 
 
 # ===================================================================== log a catch
@@ -441,10 +464,10 @@ def render_catch_page() -> None:
     t_log, t_map, t_rec, t_hist = st.tabs(
         ["Log a catch", "Map & spots", "Today's best", "Catch history"])
     with t_log:
-        _log_tab()
+        _safe(_log_tab)
     with t_map:
-        _spots_tab()
+        _safe(_spots_tab)
     with t_rec:
-        _rec_tab()
+        _safe(_rec_tab)
     with t_hist:
-        _hist_tab()
+        _safe(_hist_tab)
