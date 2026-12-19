@@ -1,8 +1,8 @@
 """Daily report: a scannable fishing briefing for today.
 
 `build_report` turns the page's current data into a plain dict (easy to test and to export);
-`render_daily_page` shows it; `to_markdown` / `to_html` make the copy / download / print
-versions. No extra dependencies.
+`render_daily_page` shows it; `to_markdown` / `to_html` / `to_text` make the copy / download /
+print versions. No extra dependencies.
 """
 from __future__ import annotations
 
@@ -20,6 +20,70 @@ from fishing.noaa import fetch_tide_events
 from fishing.scoring import TEMP_SOURCE_LABEL, generate_all_candidate_spots, summarize_species
 from fishing.species import SPECIES_DB
 from fishing.weather import forecast_hours
+
+# ---------- Texas / Matagorda coast priorities ----------
+
+COOL_F = 68.0
+# (name keys, always-on bonus, extra bonus in cool conditions, local note)
+TX_PRIORITY = (
+    (("black drum",), 5, 6,
+     "A Matagorda staple all year. In cool water they school on shell and channel edges; "
+     "fish live shrimp, crab or cut bait on the bottom."),
+    (("sheepshead",), 3, 8,
+     "Cool-season fish on pilings, jetty rock, bridges and bulkheads; fiddler crab, shrimp or "
+     "oyster fished tight to the structure."),
+    (("red drum", "redfish"), 6, 3,
+     "The backbone of the Matagorda system: marsh drains, shell and grass edges, and cuts on "
+     "moving tide."),
+    (("spotted seatrout", "speckled", "sea trout"), 5, 2,
+     "Cooler water pushes them to deeper holes and channel edges; slow soft plastics or live "
+     "shrimp under a cork."),
+    (("flounder",), 0, 8,
+     "A cool-front fish: mud and sand edges, drains and cuts on a falling tide. Boosted only "
+     "in cooler conditions."),
+)
+
+
+def _is_cool(temp_f: float | None, month: int) -> bool:
+    if temp_f is not None:
+        return temp_f < COOL_F
+    return month in (11, 12, 1, 2, 3)
+
+
+def local_priority(name: str, common: str, temp_f: float | None, month: int) -> tuple[int, str | None]:
+    """(ranking bonus, local note) for the Texas coast species that matter most."""
+    cool = _is_cool(temp_f, month)
+    key = f"{name} {common}".lower()
+    for keys, always, cool_bonus, note in TX_PRIORITY:
+        if any(k in key for k in keys):
+            bonus = always + (cool_bonus if cool else 0)
+            return (bonus, note) if bonus else (0, None)
+    return 0, None
+
+
+def regional_structures(temp_f: float | None, month: int) -> list[tuple[str, str]]:
+    """Extra structure types to look for on the Matagorda / Texas coast today."""
+    always = [
+        ("Shell reefs and scattered shell", "Redfish and black drum hold on oyster shell all year."),
+        ("Marsh drains, guts and cuts", "Bait funnels out on a falling tide; redfish, trout and "
+                                        "flounder wait at the mouth."),
+    ]
+    if _is_cool(temp_f, month):
+        return [
+            ("Deep channel edges and dredged holes",
+             "Trout and drum stack in deeper, steadier water after fronts."),
+            ("Pilings, bridge supports and jetty rock",
+             "Sheepshead are at their best here in cool water."),
+            ("Mud and sand edges beside drains",
+             "Flounder ambush bait here on cooler, falling water."),
+            ("Dark mud flats in afternoon sun",
+             "The warmest shallow water draws redfish and trout on cold days."),
+        ] + always
+    return [
+        ("Grass flat edges and potholes", "Trout and redfish feed here on warm mornings and evenings."),
+        ("Shoreline points with moving water", "Bait and wind-driven current concentrate feeding fish."),
+    ] + always
+
 
 # ---------- scoring helpers ----------
 
@@ -63,7 +127,7 @@ def _dm(lat: float, lon: float) -> str:
 
 def _history(name: str, catches: list[dict[str, Any]], cur: dict[str, Any]) -> tuple[str, int]:
     """(note, number of catches in conditions like today's)."""
-    mine = [c for c in catches if c.get("species") == name]
+    mine = [c for c in (catches or []) if c.get("species") == name]
     if not mine:
         return "No catches of this species logged yet.", 0
     try:
@@ -123,12 +187,19 @@ def build_report(
     errors: dict[str, str], best_lines: list[str], best_note: str | None, thunder_hours: int,
     when_text: str, tz: Any,
 ) -> dict[str, Any]:
+    try:
+        month = datetime.now(tz).month
+    except Exception:
+        month = datetime.now().month
+
     # ---- species ----
     species = []
     for n, d in ranked_species.items():
         sm = d["summary"]
         e = ease_score(sm)
         note, n_sim = _history(n, saved_catches, cur)
+        bonus, local_note = local_priority(
+            n, getattr(d.get("profile"), "common_name", "") or "", temp_f, month)
         species.append({
             "name": n, "ease": e, "label": ease_label(e), "feeding": sm["feeding_activity"],
             "feeding_label": sm["activity_label"], "habitat": sm["habitat_suitability"],
@@ -136,9 +207,11 @@ def build_report(
             "stained": bool(sm["is_stained"]), "forage": list(sm["forage"]),
             "structures": list(sm["structures"]), "zone_ok": bool(sm["zone_ok"]),
             "history": note, "n_similar": n_sim, "selected": n in selected,
+            "bonus": bonus, "local_note": local_note,
         })
-    # equal scores are common in good conditions: your picks first, then catch history
-    species.sort(key=lambda x: (x["ease"], x["selected"], x["n_similar"]), reverse=True)
+    # Local Texas-coast priority nudges the ranking; ties go to your picks, then catch history.
+    species.sort(key=lambda x: (x["ease"] + x["bonus"], x["selected"], x["n_similar"]),
+                 reverse=True)
 
     # ---- conditions ----
     wind = val.get("wind_speed_mph")
@@ -200,8 +273,8 @@ def build_report(
 
     # ---- structure types ----
     have: dict[str, int] = {}
-    for s in saved_spots:
-        k = today.scoring_type(s["structure"])
+    for s in saved_spots or []:
+        k = today.scoring_type(s.get("structure"))
         have[k] = have.get(k, 0) + 1
     pr = (trends or {}).get("pressure_label")
     structures = []
@@ -217,6 +290,7 @@ def build_report(
             "name": r["name"], "score": r["score"], "look": r["look"], "why": why,
             "cons": list(r["cons"]), "water": water, "saved": have.get(r["name"], 0),
         })
+    regional = regional_structures(temp_f, month) if mode != "Freshwater Mode" else []
 
     # ---- caveats ----
     cav = []
@@ -254,7 +328,7 @@ def build_report(
     head = []
     if pick:
         head.append(f"Best of your picks: {pick['name']} ({pick['label']}, ease {pick['ease']})")
-        if top and top["name"] != pick["name"] and top["ease"] > pick["ease"]:
+        if top and top["name"] != pick["name"] and top["ease"] + top["bonus"] > pick["ease"] + pick["bonus"]:
             head.append(f"easiest overall: {top['name']} (ease {top['ease']})")
     elif top:
         head.append(f"Best bet: {top['name']} ({top['label']}, ease {top['ease']})")
@@ -268,7 +342,8 @@ def build_report(
         "radius_nm": radius_nm, "mode": mode, "selected": selected,
         "headline": "; ".join(head) if head else "Not enough data for a recommendation.",
         "conditions": conditions, "expected": expected, "best_times": best_lines,
-        "species": species, "spots": spot_rows, "structures": structures, "caveats": cav,
+        "species": species, "spots": spot_rows, "structures": structures, "regional": regional,
+        "caveats": cav,
         "pressure_note": (f"Pressure is {pr.lower()}; it is shown for context and is not part "
                           "of the structure scores." if pr else None),
     }
@@ -294,8 +369,10 @@ def _blocks(rep: dict[str, Any]) -> list[tuple]:
         b += [("h3", f"{i}. {s['name']}: {s['label']} (ease {s['ease']})"),
               ("p", f"Feeding {s['feeding']}% ({s['feeding_label']}) · habitat "
                     f"{'unknown' if s['habitat'] is None else str(s['habitat']) + '%'} · "
-                    f"confidence {s['confidence']}%. {s['history']}"),
-              ("ul", s["why"]),
+                    f"confidence {s['confidence']}%. {s['history']}")]
+        if s.get("local_note"):
+            b.append(("p", "Texas coast: " + s["local_note"]))
+        b += [("ul", s["why"]),
               ("p", f"Tackle ({'stained / windy' if s['stained'] else 'clear'}): {t['bait_lure']}; "
                     f"{t['color']}; {t['size_weight']}; {t['presentation']}.")]
     b.append(("h2", "2. Top saved and imported spots"))
@@ -324,7 +401,10 @@ def _blocks(rep: dict[str, Any]) -> list[tuple]:
         have = f"{s['saved']} saved" if s["saved"] else "none saved yet"
         items.append(f"{s['name']} (score {s['score']}, {have}): {'; '.join(s['why'])}; "
                      f"{s['water']}. Look for: {s['look']}")
-    b.append(("ul", items))
+    b.append(("ul", items or ["No structure ranking available."]))
+    if rep.get("regional"):
+        b += [("h3", "Also check on the Texas coast"),
+              ("ul", [f"{n}: {w}" for n, w in rep["regional"]])]
     if rep["pressure_note"]:
         b.append(("p", rep["pressure_note"]))
     b += [("h2", "Data quality and caveats"), ("ul", rep["caveats"])]
@@ -341,6 +421,24 @@ def to_markdown(rep: dict[str, Any]) -> str:
         else:
             out.append("\n".join(f"- {x}" for x in blk[1]))
     return "\n\n".join(out) + "\n"
+
+
+def to_text(rep: dict[str, Any]) -> str:
+    """Plain text: no markdown symbols, easy to paste into a text message or notes app."""
+    out: list[str] = []
+    for blk in _blocks(rep):
+        kind = blk[0]
+        if kind == "h1":
+            out += [blk[1].upper(), "=" * len(blk[1])]
+        elif kind == "h2":
+            out += ["", blk[1].upper(), "-" * len(blk[1])]
+        elif kind == "h3":
+            out += ["", blk[1]]
+        elif kind == "p":
+            out.append(blk[1].replace("**", ""))
+        else:
+            out += [f"  * {x}" for x in blk[1]]
+    return "\n".join(out) + "\n"
 
 
 def _inline(text: str) -> str:
@@ -391,7 +489,8 @@ def render_daily_page(
             saved_spots, saved_catches, cur, clarity=clarity, species=selected or None,
             profiles=profiles, center=(lat, lon), max_dist_nm=radius_nm, spot_limit=8)
     except Exception as e:
-        recs, spot_notes = [], [f"Spot picks could not be computed ({type(e).__name__})."]
+        recs, spot_notes = [], [f"Spot picks could not be computed ({type(e).__name__}: "
+                                f"{str(e)[:120]})."]
 
     focus = SPECIES_DB[selected[0] if selected else order[0]]
     best_lines, thunder, best_note = _best_windows(
@@ -442,6 +541,8 @@ def render_daily_page(
             b.metric("Habitat fit", "Unknown" if s["habitat"] is None else f"{s['habitat']}%")
             c.metric("Confidence", f"{s['confidence']}%")
             st.caption(s["history"])
+            if s.get("local_note"):
+                st.markdown("**Texas coast:** " + s["local_note"])
             st.markdown("**Why**")
             for x in s["why"]:
                 st.markdown(f"- {x}")
@@ -490,6 +591,10 @@ def render_daily_page(
         if s["cons"]:
             st.markdown(f"- Weaker on: {'; '.join(s['cons'])}")
         st.markdown(f"- Look for: {s['look']}")
+    if rep["regional"]:
+        st.markdown("**Also check on the Texas coast**")
+        for n, w in rep["regional"]:
+            st.markdown(f"- **{n}:** {w}")
     if rep["pressure_note"]:
         st.caption(rep["pressure_note"])
 
@@ -500,15 +605,19 @@ def render_daily_page(
 
     st.markdown("---")
     st.markdown("#### Share or print")
-    md, page = to_markdown(rep), to_html(rep)
+    md, page, txt = to_markdown(rep), to_html(rep), to_text(rep)
     stamp = now_utc.strftime("%Y-%m-%d")
-    d1, d2 = st.columns(2)
-    d1.download_button("Download print-friendly page (.html)", page,
+    d1, d2, d3 = st.columns(3)
+    d1.download_button("Download plain text (.txt)", txt,
+                       file_name=f"fishing-report-{stamp}.txt", mime="text/plain",
+                       key="daily_dl_txt")
+    d2.download_button("Download print-friendly page (.html)", page,
                        file_name=f"fishing-report-{stamp}.html", mime="text/html",
                        key="daily_dl_html")
-    d2.download_button("Download as text (.md)", md, file_name=f"fishing-report-{stamp}.md",
-                       mime="text/markdown", key="daily_dl_md")
+    d3.download_button("Download as markdown (.md)", md,
+                       file_name=f"fishing-report-{stamp}.md", mime="text/markdown",
+                       key="daily_dl_md")
     st.caption("To print or save as PDF, open the downloaded .html file and use your browser's "
                "Print command. It is laid out for one narrow column.")
     with st.expander("Copy as text"):
-        st.code(md, language="markdown")
+        st.code(txt, language="text")
