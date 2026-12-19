@@ -149,14 +149,6 @@ def apply_global_styles(day_mode: bool = False) -> None:
             color: var(--reef-accent-soft);
         }}
 
-        /* Main spot map section */
-
-        .reef-subtitle {{
-            font-size: 0.86rem;
-            color: var(--reef-text-secondary);
-            margin-bottom: 0.35rem;
-        }}
-
         /* Recent list */
 
         .reef-list-item {{
