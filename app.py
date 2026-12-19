@@ -18,12 +18,14 @@ from fishing.constants import DEFAULT_LAT, DEFAULT_LON, LIGHT_WINDOWS, MOON_PHAS
 from fishing.forecast import WINDOWS, best_times, hourly_feeding, window_summary
 from fishing.formatting import fmt_duration, fmt_hour, fmt_local, fmt_or_unavail, viewer_tz
 from fishing.geo import cardinal, norm_deg, offset_nm
+from fishing.import_ui import render_import_page
 from fishing.mapview import build_map
 from fishing.models import Reading
 from fishing.noaa import MAX_MEASURED_TEMP_NM, fetch_noaa, fetch_tide_events
 from fishing.scoring import TEMP_SOURCE_LABEL, generate_all_candidate_spots, summarize_species
 from fishing.species import SPECIES_DB
 from fishing.weather import compute_trends, fetch_conditions, fetch_hourly, forecast_hours, trend_notes
+from fishing.weekly import render_weekly_page
 from fishing.zones import SALTWATER_ZONES, check_zone
 
 st.set_page_config(
@@ -239,14 +241,20 @@ def forecast_section(
 def main() -> None:
     # ---- page switch: conditions & forecast (below) vs. catch log ----------
     page = st.sidebar.radio(
-        "Page", ["Conditions & forecast", "Catch log & learned spots"], key="page"
+        "Page",
+        ["Conditions & forecast", "Weekly forecast", "Catch log & learned spots", "Import spots"],
+        key="page",
     )
-    if page.startswith("Catch"):
+    if page.startswith("Catch") or page == "Import spots":
         for k in _CONDITIONS_KEYS:  # keep the conditions page's settings while away
             if k in st.session_state:
                 st.session_state[k] = st.session_state[k]
-        render_catch_page()
+        if page == "Import spots":
+            render_import_page()
+        else:
+            render_catch_page()
         return
+    weekly = page == "Weekly forecast"
 
     st.title("Saltwater & Freshwater Fishing Intelligence")
     st.caption(
@@ -397,6 +405,26 @@ def main() -> None:
             "'Unavailable' and left out of scoring (not replaced with defaults): "
             + "; ".join(f"{k}: {v}" for k, v in errors.items())
         )
+
+    if weekly:
+        getattr(st, zone["level"] if zone["level"] in ("success", "warning", "info") else "info")(
+            zone["msg"]
+        )
+        if not zone["ok"]:
+            st.stop()
+        render_weekly_page(
+            profile=profile,
+            hourly=hourly,
+            lat=float(lat),
+            lon=float(lon),
+            moon_phase=moon_phase,
+            fresh=fresh,
+            tide_info=tide_info,
+            now_utc=now_utc,
+            tz=tz,
+            tz_name=tz_name,
+        )
+        return
 
     st.subheader("Current conditions")
     c1, c2, c3, c4 = st.columns(4)
