@@ -17,6 +17,7 @@ from streamlit_js_eval import get_geolocation
 
 from fishing import basemaps, catchlog, learn, photo, structure
 from fishing.constants import DEFAULT_LAT, DEFAULT_LON
+from fishing.coords import as_point
 from fishing.formatting import viewer_tz
 from fishing.history_weather import snapshot
 from fishing.species import SPECIES_DB
@@ -32,9 +33,12 @@ def _snap(lat: float, lon: float, when_iso: str, wt: float | None, tide: bool) -
 
 
 def _home(spots: list[dict], catches: list[dict]) -> tuple[float, float]:
-    """Where to center: the most recently added spot or catch."""
-    pts = [(s["created_at"], s["lat"], s["lon"]) for s in spots]
-    pts += [(c["created_at"], c["lat"], c["lon"]) for c in catches]
+    """Where to center: the most recently added valid spot or catch."""
+    pts = []
+    for row in list(spots) + list(catches):
+        p = as_point(row)
+        if p:
+            pts.append((str(row.get("created_at") or ""), p[0], p[1]))
     if not pts:
         return (DEFAULT_LAT, DEFAULT_LON)
     _, la, lo = max(pts)
@@ -45,6 +49,8 @@ def _home(spots: list[dict], catches: list[dict]) -> tuple[float, float]:
 def _make_map(center: tuple[float, float], zoom: int, *, spots: list[dict],
               catches: list[dict], scores: dict[int, int] | None = None,
               pending: tuple[float, float] | None = None, fit: bool = False) -> folium.Map:
+    spots = [s for s in spots if as_point(s)]
+    catches = [c for c in catches if as_point(c)]
     fmap = folium.Map(location=list(center), zoom_start=zoom, tiles=None, max_zoom=21)
     basemaps.add_basemaps(fmap)
 
@@ -55,7 +61,7 @@ def _make_map(center: tuple[float, float], zoom: int, *, spots: list[dict],
             fill = structure.STRUCTURES.get(s["structure"], {}).get("color", "#888")
         else:
             fill = "#2e9e4f" if sc >= 65 else "#f0a030" if sc >= 45 else "#888888"
-        label = html.escape(s["name"] or s["structure"])
+        label = html.escape(s.get("name") or s["structure"])
         body = f"<b>{label}</b><br>{html.escape(s['structure'])}"
         if sc is not None:
             body += f"<br>Today's score: {sc}"
@@ -88,6 +94,24 @@ def _make_map(center: tuple[float, float], zoom: int, *, spots: list[dict],
     return fmap
 
 
+def _cached_map(slot: str, center: tuple[float, float], zoom: int, **kw: Any) -> folium.Map:
+    """Reuse the same Folium object while its content is unchanged, so Leaflet keeps the
+    zoom and pan the person left it at across reruns."""
+    sig = hashlib.sha1(repr((
+        center, zoom,
+        [(s["id"], s["lat"], s["lon"], s["structure"]) for s in kw["spots"]],
+        [c["id"] for c in kw["catches"]],
+        sorted((kw.get("scores") or {}).items()),
+        kw.get("fit"),
+    )).encode()).hexdigest()
+    hit = st.session_state.get(slot)
+    if hit and hit[0] == sig:
+        return hit[1]
+    fmap = _make_map(center, zoom, **kw)
+    st.session_state[slot] = (sig, fmap)
+    return fmap
+
+
 def _legend() -> None:
     with st.expander("Color key"):
         st.markdown(
@@ -105,19 +129,21 @@ def _spots_tab() -> None:
 
     st.caption("Zoom in on the satellite view, then click the exact spot to drop a pin. Fill "
                "in the form under the map and save. Saved spots stay put when you switch layers.")
-    fmap = _make_map(view["center"], view["zoom"], spots=spots, catches=catches, pending=pending)
-    out = st_folium(fmap, center=view["center"], zoom=view["zoom"], height=580,
-                    use_container_width=True, key="spot_map",
-                    returned_objects=["last_clicked", "center", "zoom"])
+    fmap = _cached_map("_spot_map", tuple(view["center"]), view["zoom"],
+                       spots=spots, catches=catches)
+    pin_fg = None
+    if pending:  # drawn through the component so the base map is NOT rebuilt on each click
+        pin_fg = folium.FeatureGroup(name="New spot")
+        folium.Marker(list(pending), tooltip="New spot (not saved yet)",
+                      icon=folium.Icon(color="red", icon="plus", prefix="fa")).add_to(pin_fg)
+    # Only clicks are returned: panning and zooming never trigger a rerun.
+    out = st_folium(fmap, height=580, use_container_width=True, key="spot_map",
+                    returned_objects=["last_clicked"], feature_group_to_add=pin_fg)
     _legend()
     _lc = (out or {}).get("last_clicked") if out else None
     st.caption("Last map click: " + (f"{_lc['lat']:.5f}, {_lc['lng']:.5f}" if _lc
                                       else "none received yet. Tap the map once."))
     if out:
-        if out.get("center"):
-            view["center"] = (out["center"]["lat"], out["center"]["lng"])
-        if out.get("zoom"):
-            view["zoom"] = out["zoom"]
         lc = out.get("last_clicked")
         if lc and (lc["lat"], lc["lng"]) != st.session_state.get("_click_seen"):
             st.session_state["_click_seen"] = (lc["lat"], lc["lng"])
@@ -139,10 +165,9 @@ def _spots_tab() -> None:
         notes = c4.text_input("Notes (optional)", key=f"ns_notes_{pn}")
         b1, b2, _ = st.columns([1, 1, 4])
         if b1.button("Save spot", type="primary", key=f"ns_save_{pn}"):
-            if stype == "Other":
-                stype = "Other"
             catchlog.add_spot(name=name.strip(), structure=stype, lat=lat, lon=lon,
-                              faces=None if faces == "Unknown" else faces, notes=notes.strip())
+                              faces=None if faces == "Unknown" else faces,
+                              notes=notes.strip(), source="manual")
             st.session_state.update(pending_pin=None, pin_n=pn + 1,
                                     saved_msg="Spot saved.")
             st.rerun()
@@ -154,8 +179,9 @@ def _spots_tab() -> None:
         with st.expander(f"Manage marked spots ({len(spots)})"):
             st.dataframe(
                 [{"ID": s["id"], "Name": s["name"], "Structure": s["structure"],
-                  "Faces": s["faces"] or "", "Lat": round(s["lat"], 5), "Lon": round(s["lon"], 5),
-                  "Notes": s["notes"]} for s in spots],
+                  "Faces": s.get("faces") or "", "Lat": round(s["lat"], 5),
+                  "Lon": round(s["lon"], 5), "Notes": s.get("notes") or "",
+                  "Source": s.get("source") or ""} for s in spots],
                 hide_index=True, width="stretch")
             did = st.selectbox("Delete a spot", [None] + [s["id"] for s in spots],
                                format_func=lambda x: "choose..." if x is None else f"#{x}",
@@ -170,10 +196,10 @@ def _db_problem(e: Exception) -> None:
     if len(msg) > 300:
         msg = msg[:300] + "..."
     st.error(
-        "Cannot connect to the database, so saved spots and catches cannot be loaded. "
+        "Cannot connect to the database, so saved spots and catches cannot be loaded or saved. "
         "Check DATABASE_URL in your Streamlit secrets (a 'password authentication failed' "
         "message means the password in the URL is wrong; copy a fresh connection string from "
-        f"Neon).\n\nDetails: {msg}"
+        f"Neon, then use the self-test below).\n\nDetails: {msg}"
     )
 
 
@@ -184,7 +210,7 @@ def render_saved_map(lat: float, lon: float, zoom: int = 11, key: str = "saved_m
     except Exception as e:
         _db_problem(e)
         return
-    fmap = _make_map((lat, lon), zoom, spots=spots, catches=catches)
+    fmap = _cached_map(f"_map_{key}", (lat, lon), zoom, spots=spots, catches=catches)
     st_folium(fmap, height=560, use_container_width=True, key=key, returned_objects=[])
     if not spots and not catches:
         st.caption("No spots or catches saved yet. Mark spots on the 'Map & spots' tab of the "
@@ -351,7 +377,8 @@ def _log_tab() -> None:
                            for x in catchlog.list_spots())
                 if not have:
                     catchlog.add_spot(name=f"{species_final} spot", structure=struct, lat=lat,
-                                      lon=lon, faces=None, notes="Added when logging a catch")
+                                      lon=lon, faces=None, notes="Added when logging a catch",
+                                      source="catch")
                     extra = f" Also marked a {struct.lower()} spot there."
             except Exception as e:
                 extra = f" (The catch saved, but the structure spot did not: {e})"
@@ -388,14 +415,15 @@ def _rec_tab() -> None:
 
     # ---- 1. marked spots ----
     near_spots = [s for s in spots
-                  if learn._hav_nm(clat, clon, s["lat"], s["lon"]) <= radius]
+                  if as_point(s) and learn._hav_nm(clat, clon, s["lat"], s["lon"]) <= radius]
     st.subheader("Your marked spots, ranked for today")
     if not near_spots:
         st.info("No marked spots in this area yet. Add some on the 'Map & spots' tab.")
     else:
         ranked = structure.rank_spots(near_spots, pool, cur, clarity)
         scores = {r["spot"]["id"]: r["score"] for r in ranked}
-        fmap = _make_map((clat, clon), 11, spots=near_spots, catches=pool, scores=scores, fit=True)
+        fmap = _cached_map("_rec_map", (clat, clon), 11, spots=near_spots, catches=pool,
+                           scores=scores, fit=True)
         st_folium(fmap, height=480, use_container_width=True, key="rec_map", returned_objects=[])
         st.caption("Green 65+, orange 45+, gray below. Blue dots are your catches. The score "
                    "blends fishing rules of thumb for each structure type with how your own "
@@ -456,7 +484,9 @@ def _rec_tab() -> None:
 
 
 # ===================================================================== add structure
-def _structure_form() -> None:
+def structure_form(prefix: str = "as", *, source: str = "manual") -> None:
+    """The 'Add a structure spot' form. The Import page reuses this exact form so the two
+    single-spot workflows can never drift apart. `prefix` keeps widget keys unique."""
     pn = st.session_state.get("pin_n", 0)
     pending = st.session_state.get("pending_pin")
     view = st.session_state.get("map_view")
@@ -469,33 +499,43 @@ def _structure_form() -> None:
     if pending:
         st.info(f"Using the pin you dropped on the map ({pending[0]:.5f}, {pending[1]:.5f}).")
     stype = st.selectbox("Structure type", structure.STRUCTURE_NAMES + ["Other"], index=None,
-                         placeholder="Choose a structure type", key=f"as_type_{tag}")
-    if st.checkbox("Use my current GPS location", key=f"as_gps_{tag}"):
+                         placeholder="Choose a structure type", key=f"{prefix}_type_{tag}")
+    if st.checkbox("Use my current GPS location", key=f"{prefix}_gps_{tag}"):
         loc = get_geolocation()
         co = (loc or {}).get("coords") if isinstance(loc, dict) else None
         if co and "latitude" in co:
-            st.session_state[f"as_lat_{tag}"] = float(co["latitude"])
-            st.session_state[f"as_lon_{tag}"] = float(co["longitude"])
+            st.session_state[f"{prefix}_lat_{tag}"] = float(co["latitude"])
+            st.session_state[f"{prefix}_lon_{tag}"] = float(co["longitude"])
         else:
             st.info("Waiting for browser location permission...")
     g1, g2 = st.columns(2)
     lat = g1.number_input("Latitude", -90.0, 90.0, float(base[0]), 0.0001, format="%.5f",
-                          key=f"as_lat_{tag}")
+                          key=f"{prefix}_lat_{tag}")
     lon = g2.number_input("Longitude", -180.0, 180.0, float(base[1]), 0.0001, format="%.5f",
-                          key=f"as_lon_{tag}")
+                          key=f"{prefix}_lon_{tag}")
     g3, g4 = st.columns(2)
     name = g3.text_input("Name (optional)", placeholder="e.g. Chester Island south point",
-                         key=f"as_name_{tag}")
-    notes = g4.text_input("Notes (optional)", key=f"as_notes_{tag}")
-    faces = st.selectbox("Which way does this edge face? (optional)", FACES, key=f"as_faces_{tag}",
+                         key=f"{prefix}_name_{tag}")
+    notes = g4.text_input("Notes (optional)", key=f"{prefix}_notes_{tag}")
+    faces = st.selectbox("Which way does this edge face? (optional)", FACES,
+                         key=f"{prefix}_faces_{tag}",
                          help="Lets the app tell if wind blows onto it or it is sheltered.")
     if st.button("SAVE STRUCTURE", type="primary", use_container_width=True,
-                 disabled=stype is None, key=f"as_save_{tag}"):
-        catchlog.add_spot(name=name.strip(), structure=stype, lat=lat, lon=lon,
-                          faces=None if faces == "Unknown" else faces, notes=notes.strip())
+                 disabled=stype is None, key=f"{prefix}_save_{tag}"):
+        try:
+            catchlog.add_spot(name=name.strip(), structure=stype, lat=lat, lon=lon,
+                              faces=None if faces == "Unknown" else faces,
+                              notes=notes.strip(), source=source)
+        except ValueError as e:
+            st.error(str(e))
+            return
         st.session_state.update(pending_pin=None, pin_n=pn + 1,
                                 saved_msg=f"Saved {stype.lower()} at {lat:.5f}, {lon:.5f}.")
         st.rerun()
+
+
+def _structure_form() -> None:
+    structure_form("as")
 
 
 # ===================================================================== history
@@ -556,8 +596,9 @@ def render_action_buttons() -> None:
                 _safe(_structure_form)
 
 
-def render_catch_page() -> None:
-    st.title("Catch Log & Learned Spots")
+def db_status_banner() -> bool:
+    """Real connection check + self-test button + loud warnings. Returns True if usable.
+    Shared by the Catch log and Import pages."""
     db_ok, backend = True, "unknown"
     try:
         backend = catchlog.backend()
@@ -574,11 +615,17 @@ def render_catch_page() -> None:
         st.error("Could not reach your Neon database, so the app is saving to TEMPORARY local "
                  "storage. Everything saved now is erased when the app restarts. Download a "
                  "CSV backup from the history tab if you want to keep it. Fix DATABASE_URL in "
-                 f"your secrets, then reboot the app.\n\nReason: {fb}")
+                 f"your secrets (the app retries every 30 seconds).\n\nReason: {fb}")
     elif db_ok and backend == "sqlite":
         st.warning("Saving to a local file. On a cloud host this is erased whenever the app "
                    "restarts. Set DATABASE_URL to a hosted Postgres database to keep your "
                    "catches, photos and spots permanently.")
+    return db_ok
+
+
+def render_catch_page() -> None:
+    st.title("Catch Log & Learned Spots")
+    db_ok = db_status_banner()
     render_action_buttons()
 
     t_map, t_rec, t_hist = st.tabs(["Map", "Today's best", "Catch history"])
