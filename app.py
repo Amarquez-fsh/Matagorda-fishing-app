@@ -128,16 +128,21 @@ def _num(v: float | None, fmt: str = ".0f") -> str:
     return "n/a" if v is None else format(v, fmt)
 
 
-def _call_build_map(kwargs: dict[str, Any], lat: float, lon: float) -> Any:
-    sig = inspect.signature(build_map)
+def _call_with_supported_kwargs(fn: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    sig = inspect.signature(fn)
     accepts_var_kw = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     )
     filtered = kwargs if accepts_var_kw else {k: v for k, v in kwargs.items() if k in sig.parameters}
+    return fn(*args, **filtered)
+
+
+def _call_build_map(kwargs: dict[str, Any], lat: float, lon: float) -> Any:
     try:
-        return build_map(**filtered)
+        return _call_with_supported_kwargs(build_map, (), kwargs)
     except Exception as e:
         st.warning(f"Map fallback ({type(e).__name__}: {str(e)[:120]}).")
+        sig = inspect.signature(build_map)
         minimal = {k: v for k, v in {"lat": lat, "lon": lon}.items() if k in sig.parameters}
         return build_map(**minimal) if minimal else build_map(lat, lon)
 
@@ -496,15 +501,12 @@ def main() -> None:
             + "; ".join(f"{k}: {v}" for k, v in errors.items())
         )
 
-    tide_source_note = ""
     if fresh:
         tide_state, tide_cycle = "N/A", "N/A"
     elif tide_input.startswith("Auto") and tide_info:
         tide_state, tide_cycle = tide_info["state"], tide_info["cycle"]
-        tide_source_note = "NOAA prediction"
     else:
         tide_state, tide_cycle = tide_state_manual, tide_cycle_manual
-        tide_source_note = "your manual selection"
         if tide_input.startswith("Auto"):
             st.warning("NOAA tide data unavailable: using your manual tide selections.")
 
@@ -730,15 +732,16 @@ def main() -> None:
             st.warning(f"{pr.common_name} is mainly a {pr.category.lower()} species, which is a poor match for '{zone['zone']}'.")
 
     try:
-        recs, rec_notes = today.recommended_spots(
-            saved_spots,
-            saved_catches,
-            cur_now,
-            clarity=clarity_level,
-            species=selected,
-            profiles={n: SPECIES_DB[n] for n in selected},
-            center=(float(lat), float(lon)),
-            max_dist_nm=float(radius_nm),
+        recs, rec_notes = _call_with_supported_kwargs(
+            today.recommended_spots,
+            (saved_spots, saved_catches, cur_now),
+            {
+                "clarity": clarity_level,
+                "species": selected,
+                "profiles": {n: SPECIES_DB[n] for n in selected},
+                "center": (float(lat), float(lon)),
+                "max_dist_nm": float(radius_nm),
+            },
         )
     except Exception as e:
         recs, rec_notes = [], [f"Recommended spots could not be computed ({type(e).__name__}: {str(e)[:120]})."]
