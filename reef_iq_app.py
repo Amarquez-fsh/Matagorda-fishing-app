@@ -19,6 +19,9 @@ from fishing.catch_ui import (
     _make_map as _make_map_full,
 )
 
+from reef_ui import apply_global_styles, header, section_title, condition_cards
+
+
 # -------------------------------------------------------------------
 # PAGE CONFIG
 # -------------------------------------------------------------------
@@ -41,36 +44,12 @@ def _snap(lat: float, lon: float, when_iso: str, wt: float | None, tide: bool) -
     return snapshot(lat, lon, datetime.fromisoformat(when_iso), water_temp_f=wt, tide=tide)
 
 
-def header_area(center_lat: float, center_lon: float) -> None:
-    tz, tz_name = viewer_tz()
-    now_local = datetime.now(timezone.utc).astimezone(tz)
-
-    st.markdown(
-        f"""
-        <div style="margin-bottom:0.6rem;">
-          <div style="font-size:1.9rem;font-weight:800;letter-spacing:0.06em;
-                      text-transform:uppercase;margin-bottom:0.05rem;">
-            Reef IQ
-          </div>
-          <div style="font-size:0.85rem;color:#9fb5c8;">
-            Private fishing intelligence for your water
-          </div>
-          <div style="font-size:0.82rem;color:#7c94aa;margin-top:0.35rem;">
-            Center: {center_lat:.3f}, {center_lon:.3f} &nbsp;·&nbsp;
-            {now_local:%A}, {now_local:%b %d} &nbsp;·&nbsp; {now_local:%-I:%M %p} {tz_name}
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
 def action_panel() -> None:
     """Inline quick actions: log catch / add structure, using your existing forms."""
     if msg := st.session_state.pop("saved_msg", None):
         st.success(msg)
 
-    c1, c2, c3 = st.columns([1.3, 1.3, 3])
+    c1, c2, _ = st.columns([1.3, 1.3, 3])
 
     with c1:
         if st.button("📷  Log catch", type="primary", use_container_width=True, key="reef_btn_photo"):
@@ -101,24 +80,80 @@ def action_panel() -> None:
 
 
 def conditions_section(center_lat: float, center_lon: float) -> dict[str, Any]:
-    """Show 'conditions now', return the current feature snapshot for use in recommendations."""
+    """Show 'conditions now' using UI cards; return feature snapshot for recommendations."""
     tz, tz_name = viewer_tz()
     now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
 
     tries_catches, tries_spots = catchlog.list_catches(), catchlog.list_spots()
     salt = any(c["water_type"] == "Saltwater" for c in tries_catches) or bool(tries_spots)
 
-    with st.spinner("Loading conditions near your water..."):
+    with st.spinner("Loading current conditions..."):
         snap = _snap(round(center_lat, 2), round(center_lon, 2), now.isoformat(), None, salt)
 
     cur = snap["features"]
 
-    st.markdown("### Conditions now")
-    st.caption(f"Near {center_lat:.2f}, {center_lon:.2f} · times shown in {tz_name}")
-    st.write(learn.describe(cur))  # your existing human-readable description
+    section_title("Conditions now")
+    st.caption(f"Near {center_lat:.2f}, {center_lon:.2f} · times in {tz_name}")
 
+    from fishing.geo import cardinal
+
+    wind_speed = cur.get("wind_speed_mph")
+    wind_dir = cur.get("wind_dir_deg")
+    if wind_speed is None:
+        wind_main = "n/a"
+        wind_sub = "Wind speed unavailable"
+    else:
+        if wind_dir is not None:
+            wind_main = f"{wind_speed:.0f} mph {cardinal(wind_dir)}"
+        else:
+            wind_main = f"{wind_speed:.0f} mph"
+        wind_sub = "Model wind at surface"
+
+    tide_state = cur.get("tide_state")
+    tide_cycle = cur.get("tide_cycle")
+    tide_main = tide_state or "n/a"
+    tide_sub = tide_cycle or ("No tide (freshwater)" if tide_state == "N/A" else "")
+
+    water_temp = cur.get("water_temp_f") or cur.get("sst_f")
+    if water_temp is not None:
+        wt_main = f"{water_temp:.0f}°F"
+        wt_sub = "Water temp / SST model"
+    else:
+        wt_main = "n/a"
+        wt_sub = "No water temp available"
+
+    pressure_hpa = cur.get("pressure_hpa")
+    if pressure_hpa is not None:
+        inhg = pressure_hpa * 0.029529983
+        pr_main = f"{inhg:.2f} inHg"
+        pr_sub = f"{pressure_hpa:.0f} hPa"
+    else:
+        pr_main = "n/a"
+        pr_sub = "Pressure unavailable"
+
+    cloud = cur.get("cloud_cover_pct")
+    cloud_main = f"{cloud:.0f}%" if cloud is not None else "n/a"
+    cloud_sub = "Cloud cover"
+
+    precip = cur.get("precip_24h_in") or cur.get("precip_in")
+    precip_main = f"{precip:.2f} in" if precip is not None else "n/a"
+    precip_sub = "Rain last 24 h" if cur.get("precip_24h_in") is not None else "Rain rate"
+
+    cards = [
+        {"label": "Wind", "value": wind_main, "sub": wind_sub, "style": "soft"},
+        {"label": "Tide", "value": tide_main, "sub": tide_sub, "style": "accent"},
+        {"label": "Water Temp", "value": wt_main, "sub": wt_sub},
+        {"label": "Pressure", "value": pr_main, "sub": pr_sub},
+        {"label": "Cloud Cover", "value": cloud_main, "sub": cloud_sub},
+        {"label": "Rain", "value": precip_main, "sub": precip_sub},
+    ]
+
+    condition_cards(cards)
+
+    st.markdown("")
+    st.write(learn.describe(cur))
     if snap["errors"]:
-        st.caption("Unavailable right now: " + ", ".join(snap["errors"]))
+        st.caption("Unavailable: " + ", ".join(snap["errors"]) + " (left blank, not guessed).")
 
     return cur
 
@@ -127,7 +162,7 @@ def todays_best_section(cur: dict[str, Any], center_lat: float, center_lon: floa
     """Condensed version of your 'Today's best' tab, all on one page."""
     catches, spots = catchlog.list_catches(), catchlog.list_spots()
 
-    st.markdown("### Today’s game plan")
+    section_title("Today’s game plan")
 
     if not catches and not spots:
         st.info(
@@ -142,10 +177,8 @@ def todays_best_section(cur: dict[str, Any], center_lat: float, center_lon: floa
     clarity = c2.selectbox("Water clarity today", ["Clear", "Stained / Choppy"], key="reef_clarity")
     radius = c3.slider("Within (NM)", 5, 300, 50, key="reef_rad")
 
-    # Filter catch pool by species if needed
     pool = [c for c in catches if sp == "Any" or c["species"] == sp]
 
-    # 1. Ranked marked spots + map
     near_spots = [s for s in spots if learn._hav_nm(center_lat, center_lon, s["lat"], s["lon"]) <= radius]
 
     map_col, list_col = st.columns([3, 2])
@@ -205,8 +238,7 @@ def todays_best_section(cur: dict[str, Any], center_lat: float, center_lon: floa
                 st.caption("  \n".join(lines))
                 st.markdown("---")
 
-    # 2. Structure types to look for today
-    st.markdown("### What to look for today (structure types)")
+    section_title("What to look for today (structure types)")
     ranked_types = structure.rank_types(cur, clarity)
     for r in ranked_types[:5]:
         with st.expander(f"{r['name']}  ·  {r['score']}", expanded=False):
@@ -221,9 +253,8 @@ def todays_best_section(cur: dict[str, Any], center_lat: float, center_lon: floa
         "Your catch history is what makes the spot ranking smarter over time."
     )
 
-    # 3. Catch hotspots from your own history
     if pool:
-        st.markdown("### Your catch hotspots (learned from your data)")
+        section_title("Your catch hotspots (learned from your data)")
         recs = learn.recommend(
             catches,
             cur,
@@ -259,16 +290,22 @@ def quick_history_section() -> None:
     if not catches:
         return
     tz, _ = viewer_tz()
-    st.markdown("### Recent catches")
+    section_title("Recent catches")
 
-    # Show latest 8 catches, newest first
     for c in catches[-8:][::-1]:
         when = c["caught_dt"].astimezone(tz)
         length = f"{c['length_in']} in" if c["length_in"] else ""
         bait = c["bait_name"] or c["bait_type"]
         st.markdown(
-            f"- #{c['id']} · {when:%Y-%m-%d %H:%M} · {c['species']} "
-            f"· {length} · {bait} at {c['lat']:.4f}, {c['lon']:.4f}"
+            f'<div class="reef-list-item">'
+            f"#{c['id']} · {when:%Y-%m-%d %H:%M} · {c['species']} "
+            f"· {length} · {bait}</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f'<div class="reef-list-sub">'
+            f"{c['lat']:.4f}, {c['lon']:.4f}</div>",
+            unsafe_allow_html=True,
         )
 
 
@@ -277,12 +314,13 @@ def quick_history_section() -> None:
 # -------------------------------------------------------------------
 
 def main() -> None:
-     # Day/night toggle
+    # Display mode toggle
     with st.sidebar:
         st.markdown("#### Display mode")
         day_mode = st.toggle("Daylight mode (bright for sun)", value=False, key="reef_day_mode")
 
     apply_global_styles(day_mode=day_mode)
+
     # Check DB connectivity first
     db_ok = True
     try:
@@ -302,7 +340,7 @@ def main() -> None:
         center_lat, center_lon = DEFAULT_LAT, DEFAULT_LON
 
     # HEADER
-    header_area(center_lat, center_lon)
+    header(center_lat, center_lon, day_mode)
 
     # QUICK ACTIONS
     action_panel()
