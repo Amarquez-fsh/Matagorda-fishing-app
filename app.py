@@ -782,7 +782,9 @@ def main() -> None:
             center=(float(lat), float(lon)), max_dist_nm=float(radius_nm),
         )
     except Exception as e:  # the map must still draw if scoring fails
-        recs, rec_notes = [], [f"Recommended spots could not be computed ({type(e).__name__})."]
+        recs, rec_notes = [], [
+            f"Recommended spots could not be computed ({type(e).__name__}: {str(e)[:120]})."
+        ]
 
     # ---- layout -----------------------------------------------------------
     left, right = st.columns([3, 2])
@@ -800,15 +802,21 @@ def main() -> None:
             spots=scored[zone_species]["spots"],
             center_lat=float(lat), center_lon=float(lon), radius_nm=float(radius_nm),
         ) if show_zones else []
+        fit_all = st.checkbox(
+            "Zoom out to show every saved spot", key="fit_all_spots",
+            help="Every saved and imported spot is always on the map. Turn this on to zoom out "
+                 "so spots outside the starting view are visible without panning.",
+        )
         fmap = build_map(
             lat=float(lat),
             lon=float(lon),
-            radius_nm=float(radius_nm),
+            radius_nm=float(radius_nm),   # only sets the starting zoom; no ring is drawn
             heat_points=heat_points,
             top_spots=zs["ranked"] if show_zones else [],
-            marked_spots=saved_spots,
+            marked_spots=saved_spots,     # all saved and imported spots, not limited by radius
             catches=saved_catches,
             recommended=recs,
+            fit_all=fit_all,
         )
         st_folium(fmap, height=560, use_container_width=True, key="cond_main_map",
                   returned_objects=[])
@@ -816,14 +824,20 @@ def main() -> None:
             st.warning(saved_err)
         cap = [
             f"Small gray dots are your {len(saved_spots)} saved and imported spots "
-            f"(background). Large amber dots are today's {len(recs)} recommended spots within "
-            f"{radius_nm:g} NM, scored from structure type, today's weather and tide, your "
-            f"catch history and the species you picked ({', '.join(selected)})."
+            f"(background, all shown). Large amber dots are today's {len(recs)} recommended spots "
+            f"within {radius_nm:g} NM of the map center (the Search radius slider sets how far "
+            "recommendations reach), scored from structure type, today's weather and tide, "
+            f"your catch history and the species you picked ({', '.join(selected)})."
         ]
         if show_zones:
             cap.append("Orange markers are the experimental top 5 condition zones; the heat map "
                        "(layer menu) is not surveyed structure or fish.")
-        st.caption(" ".join(cap) + " " + " ".join(rec_notes))
+        st.caption(" ".join(cap))
+        if not recs:
+            st.info("No recommended spots for today. " + " ".join(rec_notes)
+                    if rec_notes else "No recommended spots qualify for today's conditions.")
+        elif rec_notes:
+            st.caption(" ".join(rec_notes))
         if recs:
             with st.expander("Why these spots today"):
                 for i, r in enumerate(recs, start=1):
