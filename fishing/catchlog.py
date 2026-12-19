@@ -1,25 +1,35 @@
 """Storage for catches (with photos) and marked spots.
 
 Persistence: set DATABASE_URL (env var or Streamlit secret) to a hosted Postgres database
-(Neon, Supabase, etc.) and everything survives restarts and redeploys. Without it the app
-falls back to a local SQLite file, which a cloud host WIPES on restart. backend() tells the UI
-which one is in use so it can warn.
+(Neon, Supabase, etc.) and everything survives restarts and redeploys. Without any URL the app
+uses a local SQLite file (fine for local development; a cloud host WIPES it on restart).
 
-Photos are stored in the database itself (about 200-400 KB each after resizing), so no
-separate file storage is needed.
+If a hosted URL IS configured but cannot be reached (for example 'password authentication
+failed'), engine() RAISES DatabaseUnavailable instead of quietly saving to a temporary file,
+so spots can no longer vanish into fallback storage. Set the environment variable
+ALLOW_SQLITE_FALLBACK=1 to get the old behavior back (the UI then warns loudly, and Neon is
+retried every 30 seconds).
+
+Photos are stored in the database itself (about 200-400 KB each after resizing).
 """
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import (Column, Float, Integer, LargeBinary, MetaData, String, Table, Text,
                         create_engine, delete, insert, select, text)
+from sqlalchemy import inspect as sa_inspect
 
 SQLITE_PATH = Path(os.environ.get("FISHING_DB", "data/fishing.db"))
+RETRY_S = 30
+_URL_KEYS = ("DATABASE_URL", "NEON_DATABASE_URL", "POSTGRES_URL")
 
 _meta = MetaData()
 catches = Table(
@@ -49,57 +59,109 @@ spots = Table(
     Column("lon", Float, nullable=False),
     Column("faces", String(4)),                           # compass side the edge faces, or NULL
     Column("notes", Text),
+    Column("source", String(40)),                         # manual / import / catch
     Column("created_at", String(40), nullable=False),
 )
 
 _engine = None
+_fallback_reason: str | None = None
+_fail: tuple[float, str] | None = None
+_last_try = 0.0
+_url_source = "none"
+
+
+class DatabaseUnavailable(RuntimeError):
+    """A hosted database is configured but cannot be reached."""
+
+
+# ---------------------------------------------------------------- connection
+def _find_url() -> tuple[str | None, str]:
+    """(url, where it came from). Env vars win over Streamlit secrets."""
+    for k in _URL_KEYS:
+        if os.environ.get(k):
+            return os.environ[k], f"environment variable {k}"
+    try:
+        import streamlit as st
+
+        sec = st.secrets
+        for k in _URL_KEYS:
+            if k in sec and sec[k]:
+                return str(sec[k]), f"Streamlit secret {k}"
+        for section in ("db", "database", "neon", "postgres"):
+            if section in sec:
+                for k in ("url", "URL", "DATABASE_URL", "database_url"):
+                    if k in sec[section] and sec[section][k]:
+                        return str(sec[section][k]), f"Streamlit secret [{section}].{k}"
+    except Exception:
+        pass
+    return None, "none"
 
 
 def _url() -> str:
-    url = os.environ.get("DATABASE_URL")
-    if not url:
-        try:
-            import streamlit as st
-
-            url = st.secrets.get("DATABASE_URL")
-        except Exception:
-            url = None
+    global _url_source
+    url, _url_source = _find_url()
     if not url:
         SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
         return f"sqlite:///{SQLITE_PATH}"
+    # Strip a pasted  psql 'postgresql://...'  wrapper, quotes and whitespace.
+    m = re.search(r"postgres(?:ql)?(?:\+\w+)?://[^\s'\"]+", url)
+    url = (m.group(0) if m else url).strip().strip("'\"")
     for old in ("postgres://", "postgresql://"):
         if url.startswith(old):
-            return "postgresql+psycopg2://" + url[len(old):]
+            url = "postgresql+psycopg2://" + url[len(old):]
+            break
+    if "neon.tech" in url and "sslmode=" not in url:
+        url += ("&" if "?" in url else "?") + "sslmode=require"
     return url
 
 
-_fallback_reason: str | None = None
+def _connect(url: str):
+    kw: dict[str, Any] = {"pool_pre_ping": True, "pool_recycle": 300}
+    if not url.startswith("sqlite"):
+        kw["connect_args"] = {"connect_timeout": 10}
+    eng = create_engine(url, **kw)
+    _meta.create_all(eng)
+    cols = {c["name"] for c in sa_inspect(eng).get_columns("marked_spots")}
+    if "source" not in cols:  # migrate tables created before this column existed
+        with eng.begin() as c:
+            c.execute(text("ALTER TABLE marked_spots ADD COLUMN source VARCHAR(40)"))
+    return eng
+
+
+def _first_line(e: Exception) -> str:
+    return ((str(e).splitlines() or [type(e).__name__])[0])[:300]
 
 
 def fallback_reason() -> str | None:
-    """Set when the hosted database could not be reached and local storage is in use."""
+    """Set only when ALLOW_SQLITE_FALLBACK=1 and the hosted database could not be reached."""
     return _fallback_reason
 
 
 def engine():
-    """Hosted database if configured and reachable; otherwise a local SQLite file so the app
-    still works. The fallback is TEMPORARY on a cloud host, and the UI says so loudly."""
-    global _engine, _fallback_reason
+    global _engine, _fallback_reason, _fail, _last_try
+    now = time.monotonic()
     if _engine is not None:
-        return _engine
+        if _fallback_reason is None or now - _last_try < RETRY_S:
+            return _engine
+    elif _fail is not None and now - _fail[0] < RETRY_S:
+        raise DatabaseUnavailable(_fail[1])
+    _last_try = now
     url = _url()
     try:
-        eng = create_engine(url, pool_pre_ping=True, pool_recycle=300)
-        _meta.create_all(eng)
-        _engine = eng
+        eng = _connect(url)
     except Exception as e:
         if url.startswith("sqlite"):
             raise
-        _fallback_reason = ((str(e).splitlines() or [type(e).__name__])[0])[:300]
-        SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        eng = create_engine(f"sqlite:///{SQLITE_PATH}")
-        _meta.create_all(eng)
-        _engine = eng
+        reason = _first_line(e)
+        if os.environ.get("ALLOW_SQLITE_FALLBACK") == "1":
+            _fallback_reason = reason
+            if _engine is None:
+                SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                _engine = _connect(f"sqlite:///{SQLITE_PATH}")
+            return _engine
+        _fail = (now, reason)
+        raise DatabaseUnavailable(reason) from e
+    _engine, _fallback_reason, _fail = eng, None, None
     return _engine
 
 
@@ -153,16 +215,50 @@ def delete_catch(catch_id: int) -> None:
 
 
 # ---------------------------------------------------------------- marked spots
-def add_spot(*, name: str, structure: str, lat: float, lon: float,
-             faces: str | None, notes: str) -> int:
+def _point(lat: Any, lon: Any) -> tuple[float, float]:
+    la, lo = float(lat), float(lon)
+    if not (math.isfinite(la) and math.isfinite(lo) and -90 <= la <= 90 and -180 <= lo <= 180):
+        raise ValueError(f"Invalid coordinates: {lat}, {lon}")
+    return la, lo
+
+
+def add_spot(*, name: str | None, structure: str, lat: float, lon: float,
+             faces: str | None = None, notes: str | None = "",
+             source: str | None = None) -> int:
+    """The ONE writer for marked spots: the Add form, the catch-log map, catch logging and
+    the Excel/CSV import all go through here (or add_spots), into `marked_spots`."""
+    la, lo = _point(lat, lon)
     with engine().begin() as c:
         res = c.execute(insert(spots).values(
-            name=name, structure=structure, lat=lat, lon=lon, faces=faces, notes=notes,
-            created_at=_now()))
+            name=name or "", structure=structure, lat=la, lon=lo, faces=faces,
+            notes=notes or "", source=source, created_at=_now()))
         return int(res.inserted_primary_key[0])
 
 
+def add_spots(rows: list[dict[str, Any]], *, source: str = "import") -> tuple[int, int]:
+    """Bulk insert in ONE transaction. Skips spots already saved (same type, ~1 m apart).
+    Returns (saved, duplicates). Raises on any database error, so nothing is half-saved."""
+    seen = {(round(s["lat"], 5), round(s["lon"], 5), (s["structure"] or "").lower())
+            for s in list_spots()}
+    saved = dups = 0
+    with engine().begin() as c:
+        for r in rows:
+            la, lo = _point(r["lat"], r["lon"])
+            key = (round(la, 5), round(lo, 5), r["structure"].lower())
+            if key in seen:
+                dups += 1
+                continue
+            seen.add(key)
+            c.execute(insert(spots).values(
+                name=r.get("name") or "", structure=r["structure"], lat=la, lon=lo,
+                faces=r.get("faces"), notes=r.get("notes") or "", source=source,
+                created_at=_now()))
+            saved += 1
+    return saved, dups
+
+
 def list_spots() -> list[dict[str, Any]]:
+    """Every saved and imported spot. No owner / source / radius filter."""
     with engine().connect() as c:
         return [dict(r._mapping) for r in c.execute(select(spots).order_by(spots.c.id))]
 
@@ -187,27 +283,27 @@ def diagnose() -> list[tuple[str, bool, str]]:
         else:
             out.append(("DATABASE_URL", True, f"host {u.host}, user {u.username}, "
                         f"database {u.database}, password {pw}"))
+        out.append(("URL came from", True, _url_source))
     except Exception as e:
         return [("DATABASE_URL", False, f"could not be read: {type(e).__name__}: {e}")]
     try:
         with engine().connect() as c:
             c.execute(text("SELECT 1"))
     except Exception as e:
-        first = (str(e).splitlines() or [type(e).__name__])[0]
-        return out + [("Connect", False, first[:300])]
+        return out + [("Connect", False, _first_line(e))]
     if _fallback_reason:
         return out + [
             ("Connect to Neon", False, _fallback_reason),
             ("Currently saving to", False,
              "a TEMPORARY local file; everything saved now is erased when the app restarts"),
         ]
-    out.append(("Connect and create tables", True, "ok"))
+    out.append(("Connect and create tables", True, f"ok ({backend()})"))
     try:
         sid = add_spot(name="__selftest__", structure="Other", lat=0.0, lon=0.0,
-                       faces=None, notes="")
+                       faces=None, notes="", source="selftest")
         delete_spot(sid)
         out.append(("Save and delete a test row", True, "ok"))
+        out.append(("Spots currently stored", True, str(len(list_spots()))))
     except Exception as e:
-        first = (str(e).splitlines() or [type(e).__name__])[0]
-        out.append(("Save and delete a test row", False, first[:300]))
+        out.append(("Save and delete a test row", False, _first_line(e)))
     return out
