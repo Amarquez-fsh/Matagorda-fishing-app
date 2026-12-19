@@ -277,6 +277,12 @@ def quick_history_section() -> None:
 # -------------------------------------------------------------------
 
 def main() -> None:
+     # Day/night toggle
+    with st.sidebar:
+        st.markdown("#### Display mode")
+        day_mode = st.toggle("Daylight mode (bright for sun)", value=False, key="reef_day_mode")
+
+    apply_global_styles(day_mode=day_mode)
     # Check DB connectivity first
     db_ok = True
     try:
