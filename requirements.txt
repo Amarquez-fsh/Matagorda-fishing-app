@@ -21,3 +21,9 @@ psycopg2-binary
 # reading Excel files on the Import spots page
 openpyxl
 xlrd
+streamlit-folium>=0.20.0
+openpyxl
+xlrd
+psycopg2-binary
+SQLAlchemy>=2.0
+pandas
