@@ -41,8 +41,35 @@ _CONDITIONS_KEYS = (
     "lat", "lon", "mode", "species_Saltwater Mode", "species_Freshwater Mode", "zone",
     "force_salt", "place_query", "use_gps", "radius", "use_wt", "wt_val", "moon",
     "tide_input", "tide_state", "tide_cycle", "light_input", "light", "clarity",
-    "show_zones", "fit_all_spots",
+    "show_zones", "fit_all_spots", "last_valid_coords",
 )
+
+
+def _valid_coords(lat_v: Any, lon_v: Any) -> bool:
+    try:
+        la, lo = float(lat_v), float(lon_v)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(la) and math.isfinite(lo)):
+        return False
+    if not (-90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0):
+        return False
+    if abs(la) >= 89.9 or abs(lo) >= 179.9:
+        return False
+    return True
+
+
+def _resolve_active_coords(lat_v: Any, lon_v: Any) -> tuple[float, float, bool]:
+    if _valid_coords(lat_v, lon_v):
+        coords = (float(lat_v), float(lon_v))
+        st.session_state["last_valid_coords"] = coords
+        return coords[0], coords[1], False
+    last = st.session_state.get("last_valid_coords")
+    if isinstance(last, (tuple, list)) and len(last) == 2 and _valid_coords(last[0], last[1]):
+        return float(last[0]), float(last[1]), True
+    fallback_lat = float(DEFAULT_LAT) if _valid_coords(DEFAULT_LAT, DEFAULT_LON) else 28.6689
+    fallback_lon = float(DEFAULT_LON) if _valid_coords(DEFAULT_LAT, DEFAULT_LON) else -95.9431
+    return fallback_lat, fallback_lon, True
 
 
 def _organic_hash(seed: str) -> float:
@@ -108,7 +135,6 @@ def _num(v: float | None, fmt: str = ".0f") -> str:
 
 
 def _call_compatible(fn: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-    """Call fn using only keyword arguments accepted by its signature (or **kwargs)."""
     sig = inspect.signature(fn)
     accepts_var_kw = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
@@ -291,13 +317,9 @@ def _load_saved() -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | Non
         for s in spots:
             if not isinstance(s, dict):
                 continue
-            try:
-                lat_v = float(s["lat"])
-                lon_v = float(s["lon"])
-            except (KeyError, TypeError, ValueError):
+            if not _valid_coords(s.get("lat"), s.get("lon")):
                 continue
-            if math.isfinite(lat_v) and math.isfinite(lon_v):
-                valid_spots.append({**s, "lat": lat_v, "lon": lon_v})
+            valid_spots.append({**s, "lat": float(s["lat"]), "lon": float(s["lon"])})
         valid_catches = [c for c in catches if isinstance(c, dict)]
         return valid_spots, valid_catches, None
     except Exception as e:
@@ -373,10 +395,13 @@ def main() -> None:
     )
     render_action_buttons()
 
+    init_lat, init_lon, _ = _resolve_active_coords(
+        st.session_state.get("lat"), st.session_state.get("lon")
+    )
     if "lat" not in st.session_state:
-        st.session_state["lat"] = DEFAULT_LAT
+        st.session_state["lat"] = init_lat
     if "lon" not in st.session_state:
-        st.session_state["lon"] = DEFAULT_LON
+        st.session_state["lon"] = init_lon
 
     sb = st.sidebar
     sb.header("Setup")
@@ -426,6 +451,7 @@ def main() -> None:
                 best = results[0]
                 st.session_state["lat"] = float(best["latitude"])
                 st.session_state["lon"] = float(best["longitude"])
+                st.session_state["last_valid_coords"] = (float(best["latitude"]), float(best["longitude"]))
                 sb.success(
                     f"Set to {best.get('name')}"
                     + (f", {best.get('admin1')}" if best.get("admin1") else "")
@@ -438,9 +464,10 @@ def main() -> None:
     if sb.checkbox("Use my GPS location", key="use_gps"):
         loc = get_geolocation()
         coords = (loc or {}).get("coords") if isinstance(loc, dict) else None
-        if coords and "latitude" in coords and "longitude" in coords:
+        if coords and _valid_coords(coords.get("latitude"), coords.get("longitude")):
             st.session_state["lat"] = float(coords["latitude"])
             st.session_state["lon"] = float(coords["longitude"])
+            st.session_state["last_valid_coords"] = (float(coords["latitude"]), float(coords["longitude"]))
         else:
             sb.info("Waiting for browser location permission...")
     lat = sb.number_input("Latitude", -90.0, 90.0, key="lat", format="%.4f", step=0.01)
@@ -450,6 +477,15 @@ def main() -> None:
         "Show estimated search zones (experimental)", value=False, key="show_zones",
         help="Auto-generated from weather and tide only. They are NOT spots you saved.",
     )
+
+    active_lat, active_lon, using_fallback_coords = _resolve_active_coords(lat, lon)
+    if using_fallback_coords:
+        st.session_state["lat"] = active_lat
+        st.session_state["lon"] = active_lon
+        sb.caption(
+            f"Showing last valid area ({active_lat:.4f}, {active_lon:.4f}) instead of "
+            f"out-of-range coordinates ({float(lat):.4f}, {float(lon):.4f})."
+        )
 
     sb.subheader("Water temperature")
     use_wt = sb.checkbox("I know the water temperature", key="use_wt")
@@ -480,7 +516,7 @@ def main() -> None:
     light_manual = sb.selectbox(
         "Light window (manual)",
         LIGHT_WINDOWS,
-        index=LIGHT_WINDOWS.index(suggest_light_window(lon)),
+        index=LIGHT_WINDOWS.index(suggest_light_window(active_lon)),
         key="light",
     )
     clarity_level = sb.selectbox("Water clarity", ["Clear", "Stained / Choppy"], key="clarity")
@@ -490,22 +526,22 @@ def main() -> None:
         "the manual boxes are used only in Manual mode or if Auto is unavailable."
     )
 
-    readings, errors = fetch_conditions(float(lat), float(lon))
-    zone = check_zone(float(lat), float(lon), mode, saltwater_zone, force_salt)
+    readings, errors = fetch_conditions(active_lat, active_lon)
+    zone = check_zone(active_lat, active_lon, mode, saltwater_zone, force_salt)
 
     tide_info: dict[str, Any] | None = None
     if not fresh and zone["ok"]:
-        noaa_readings, tide_info, noaa_errors = fetch_noaa(float(lat), float(lon), now_utc)
+        noaa_readings, tide_info, noaa_errors = fetch_noaa(active_lat, active_lon, now_utc)
         readings.update(noaa_readings)
         errors.update(noaa_errors)
     val = {k: r.value for k, r in readings.items()}
 
-    sun = sun_summary(float(lat), float(lon), now_utc)
+    sun = sun_summary(active_lat, active_lon, now_utc)
     tz, tz_name = viewer_tz()
     trends: dict[str, Any] | None = None
     hourly: dict[str, Any] | None = None
     try:
-        hourly = fetch_hourly(float(lat), float(lon))
+        hourly = fetch_hourly(active_lat, active_lon)
         trends = compute_trends(hourly, now_utc)
     except Exception as e:
         errors["weather-trends"] = net.short_err(e)
@@ -514,11 +550,15 @@ def main() -> None:
     else:
         light_window, light_kind = light_manual, "user-entered"
 
-    if errors:
+    visible_errors = {
+        k: v for k, v in errors.items()
+        if not (using_fallback_coords and k.startswith("marine-"))
+    }
+    if visible_errors:
         st.warning(
             "Some data requests failed or returned nothing. Affected values are shown as "
             "'Unavailable' and left out of scoring (not replaced with defaults): "
-            + "; ".join(f"{k}: {v}" for k, v in errors.items())
+            + "; ".join(f"{k}: {v}" for k, v in visible_errors.items())
         )
 
     tide_source_note = ""
@@ -530,8 +570,8 @@ def main() -> None:
     else:
         tide_state, tide_cycle = tide_state_manual, tide_cycle_manual
         tide_source_note = "your manual selection"
-        if tide_input.startswith("Auto"):
-            st.warning("NOAA tide data unavailable: using your manual tide selections.")
+        if tide_input.startswith("Auto") and not using_fallback_coords:
+            st.caption("NOAA tide predictions unavailable for this location; using manual tide fallback.")
 
     measured = [
         readings[k]
@@ -596,8 +636,8 @@ def main() -> None:
         render_weekly_page(
             profile=wk_profile,
             hourly=hourly,
-            lat=float(lat),
-            lon=float(lon),
+            lat=active_lat,
+            lon=active_lon,
             moon_phase=moon_phase,
             fresh=fresh,
             tide_info=tide_info,
@@ -615,350 +655,5 @@ def main() -> None:
             st.stop()
         daily.render_daily_page(
             mode=mode, fresh=fresh, selected=selected, all_names=species_names,
-            lat=float(lat), lon=float(lon), radius_nm=float(radius_nm), base=base,
-            cur=cur_now, temp_key=temp_key, temp_f=temp_f, clarity=clarity_level,
-            completeness=completeness, trends=trends, tide_info=tide_info,
-            tide_state=tide_state, val=val, errors=errors, hourly=hourly,
-            moon_phase=moon_phase, light_window=light_window, now_utc=now_utc, tz=tz,
-            saved_spots=saved_spots, saved_catches=saved_catches, saved_err=saved_err,
-            context_notes=trend_notes(trends) if trends else [],
-        )
-        return
-
-    st.subheader("Current conditions")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Air temp", fmt_or_unavail(val["air_temp_f"], "°F", ".0f"))
-    wind_txt = (
-        "Unavailable"
-        if val["wind_speed_mph"] is None
-        else f"{val['wind_speed_mph']:.0f} mph"
-        + (f" {cardinal(val['wind_dir_deg'])}" if val["wind_dir_deg"] is not None else "")
-    )
-    c2.metric("Wind", wind_txt)
-    c3.metric("Gusts", fmt_or_unavail(val["wind_gusts_mph"], "mph", ".0f"))
-    c4.metric("Pressure", fmt_or_unavail(val["pressure_hpa"], "hPa", ".0f"))
-    c5, c6, c7, c8 = st.columns(4)
-    c5.metric("Cloud cover", fmt_or_unavail(val["cloud_cover_pct"], "%", ".0f"))
-    c6.metric("Precip", fmt_or_unavail(val["precip_in"], "in", ".2f"))
-    c7.metric("Sea surface temp (model)", fmt_or_unavail(val["sst_f"], "°F", ".0f"))
-    c8.metric("Wave height (model)", fmt_or_unavail(val["wave_height_m"], "m"))
-
-    getattr(st, zone["level"] if zone["level"] in ("success", "warning", "info") else "info")(
-        zone["msg"]
-    )
-    if not zone["ok"]:
-        st.stop()
-
-    st.subheader("Light")
-    l1, l2, l3, l4 = st.columns(4)
-    l1.metric("Light window", light_window)
-    l2.metric("Sun angle", f"{sun['elevation_deg']:.0f}°")
-    ns, nd = sun["next_sunrise"], sun["next_civil_dawn"]
-    nss, ndu = sun["next_sunset"], sun["next_civil_dusk"]
-    l3.metric("Next sunrise", fmt_local(ns, tz),
-              None if ns is None else f"first light {fmt_local(nd, tz)}", delta_color="off")
-    l4.metric("Next sunset", fmt_local(nss, tz),
-              None if nss is None else f"last light {fmt_local(ndu, tz)}", delta_color="off")
-    uv = trends["uv_index"] if trends else None
-    vis = trends["visibility_mi"] if trends else None
-    cl = val["cloud_cover_pct"]
-    st.caption(
-        f"Times shown in your browser time zone ({tz_name}). Sun position is computed from "
-        f"date, time and location. Moon: {moon_phase}. "
-        f"UV index: {'n/a' if uv is None else f'{uv:.0f}'}; visibility: "
-        f"{'n/a' if vis is None else f'{vis:g} mi'}; cloud cover: "
-        f"{'n/a' if cl is None else f'{cl:.0f}%'} (model values)."
-    )
-
-    st.subheader("Weather trends and outlook")
-    if trends is None:
-        st.info("Hourly trend data unavailable right now; trend analysis was skipped.")
-    else:
-        w1, w2, w3, w4 = st.columns(4)
-        d3 = trends["pressure_d3"]
-        w1.metric("Pressure trend", trends["pressure_label"],
-                  None if d3 is None else f"{d3:+.1f} hPa / 3 h", delta_color="off")
-        w2.metric("Wind steadiness (6 h)", trends["wind_steadiness"],
-                  None if trends["wind_shift_past6"] is None
-                  else f"{trends['wind_shift_past6']}° shift", delta_color="off")
-        w3.metric("Rain past 24 h / 72 h",
-                  f"{fmt_or_unavail(trends['rain_24h'], 'in', '.2f')} / "
-                  f"{fmt_or_unavail(trends['rain_72h'], 'in', '.2f')}")
-        o12 = trends["outlook"][12]
-        w4.metric("Rain next 12 h", fmt_or_unavail(o12["rain_in"], "in", ".2f"))
-        st.dataframe(
-            [
-                {
-                    "Window": f"Next {k} h",
-                    "Max wind (mph)": o["max_wind_mph"],
-                    "Max gust (mph)": o["max_gust_mph"],
-                    "Rain (in)": o["rain_in"],
-                    "Pressure change (hPa)": o["pressure_change_hpa"],
-                    "Temp change (°F)": o["temp_change_f"],
-                }
-                for k, o in trends["outlook"].items()
-            ],
-            width="stretch",
-            hide_index=True,
-        )
-        st.caption(
-            "Past hours are model analysis and future hours are model forecast (Open-Meteo), "
-            f"valid {trends['valid_time']:%Y-%m-%d %H:%M} UTC. Front detection is a simple "
-            "heuristic, not a forecaster's analysis."
-        )
-
-    if not fresh:
-        st.subheader("Tides and measured water data (NOAA)")
-        t1, t2, t3, t4 = st.columns(4)
-        if tide_info:
-            t1.metric("Tide stage", tide_info["state"])
-            t2.metric(
-                f"Next {tide_info['next_type'].lower()} tide",
-                f"in {fmt_duration(tide_info['mins_to_next'])}",
-                f"around {fmt_local(tide_info['next_time'], tz)}",
-                delta_color="off",
-            )
-            t3.metric("Tide range", f"{tide_info['range_ft']:.1f} ft")
-            t4.metric("Cycle (vs next 2 wks)", tide_info["cycle"].replace(" Tide", ""))
-            st.caption(
-                f"Predictions for {tide_info['station_name']} (#{tide_info['station_id']}), "
-                f"{tide_info['distance_nm']:.0f} NM away. Tide stage is from predicted "
-                "water level; current in passes and channels can turn later than the water "
-                "level does. Spring/neap compares this tide's range with the next ~2 weeks."
-            )
-        else:
-            t1.metric("Tide stage", "Unavailable")
-            st.caption("No NOAA tide prediction available for this location right now.")
-        mr1, mr2, mr3 = st.columns(3)
-        for col, key, unit, fmt in (
-            (mr1, "coops_wtmp_f", "°F", ".0f"),
-            (mr2, "buoy_wtmp_f", "°F", ".0f"),
-            (mr3, "buoy_wvht_m", "m", ".1f"),
-        ):
-            r = readings.get(key)
-            label = {"coops_wtmp_f": "Water temp (tide station)",
-                     "buoy_wtmp_f": "Water temp (buoy)",
-                     "buoy_wvht_m": "Wave height (buoy)"}[key]
-            col.metric(label, fmt_or_unavail(r.value if r else None, unit, fmt))
-            if r and r.value is not None:
-                col.caption(r.note)
-
-    kind_for = {"USER": "user-entered", "MEAS": "measured", "SST": "modeled",
-                "AIR": "estimated", "NONE": "unavailable"}
-    extras = [
-        Reading("Moon phase", None, moon_phase, "computed", "Mean synodic-month formula",
-                note="Astronomical approximation"),
-        Reading("Light window", None, light_window, light_kind,
-                "Solar-position calculation" if light_kind == "computed" else "You",
-                note="From sun elevation and time vs. solar noon" if light_kind == "computed"
-                else "Your manual selection"),
-        Reading("Sun elevation", sun["elevation_deg"], "°", "computed",
-                "NOAA solar-calculator equations", timestamp=f"{now_utc:%Y-%m-%d %H:%M} UTC",
-                grid_lat=float(lat), grid_lon=float(lon)),
-        Reading("Water clarity", None, clarity_level, "user-entered", "You"),
-        Reading("Water temperature used in scoring", temp_f, "°F", kind_for[temp_key],
-                "You" if temp_key == "USER" else "see note",
-                note=f"{TEMP_SOURCE_LABEL[temp_key]}. {temp_note}"),
-    ]
-    if not fresh:
-        if tide_source_note == "NOAA prediction" and tide_info:
-            prov = (f"NOAA CO-OPS predictions, {tide_info['station_name']} "
-                    f"(#{tide_info['station_id']})")
-            extras += [
-                Reading("Tide stage", None, tide_state, "forecast", prov,
-                        distance_nm=tide_info["distance_nm"],
-                        note="Derived from predicted high/low times"),
-                Reading("Tide cycle", None, tide_cycle, "forecast", prov,
-                        distance_nm=tide_info["distance_nm"],
-                        note=f"Range {tide_info['range_ft']} ft vs "
-                             f"{tide_info['mean_range_ft']} ft mean (ratio {tide_info['ratio']})"),
-            ]
-        else:
-            extras += [
-                Reading("Tide stage", None, tide_state, "user-entered", "You"),
-                Reading("Tide cycle", None, tide_cycle, "user-entered", "You"),
-            ]
-    if trends:
-        t_ts = f"{trends['valid_time']:%Y-%m-%d %H:%M} UTC"
-        for label, value, unit, kind in (
-            ("Pressure change, past 3 h", trends["pressure_d3"], "hPa", "modeled"),
-            ("Pressure change, past 24 h", trends["pressure_d24"], "hPa", "modeled"),
-            ("Pressure change, next 6 h", trends["pressure_f6"], "hPa", "forecast"),
-            ("Rain, past 24 h", trends["rain_24h"], "in", "modeled"),
-            ("Rain, past 48 h", trends["rain_48h"], "in", "modeled"),
-            ("Rain, past 72 h", trends["rain_72h"], "in", "modeled"),
-            ("Rain, next 12 h", trends["outlook"][12]["rain_in"], "in", "forecast"),
-            ("Wind direction steadiness (0-1)", trends["wind_r"], "", "computed"),
-            ("UV index", trends["uv_index"], "", "modeled"),
-            ("Solar radiation", trends["solar_wm2"], "W/m2", "modeled"),
-            ("Visibility", trends["visibility_mi"], "mi", "modeled"),
-        ):
-            extras.append(Reading(label, value, unit, kind if value is not None else "unavailable",
-                                  WEATHER_PROVIDER, timestamp=t_ts,
-                                  grid_lat=float(lat), grid_lon=float(lon)))
-    with st.expander("Data quality: where every value comes from"):
-        st.dataframe(data_quality_rows(readings, extras), width="stretch", hide_index=True)
-        st.caption(
-            "'measured' = reading from a real station/buoy (distance shown). 'modeled' = "
-            "output of a weather/ocean model at the grid cell shown, not a sensor at your "
-            "spot. 'forecast' = NOAA prediction. 'user-entered', 'computed' and "
-            "'estimated' are labeled as such."
-        )
-
-    scored = daily.score_species(
-        selected, lat=float(lat), lon=float(lon), radius_nm=float(radius_nm), base=base,
-        temp_key=temp_key, clarity=clarity_level, completeness=completeness,
-        notes=trend_notes(trends) if trends else [],
-    )
-    for n in selected:
-        sm = scored[n]["summary"]
-        if not sm["zone_ok"]:
-            pr = SPECIES_DB[n]
-            st.warning(
-                f"{pr.common_name} is mainly a {pr.category.lower()} species, which "
-                f"is a poor match for '{zone['zone']}'. Scores are reduced. Change the water "
-                "type if that is wrong."
-            )
-
-    try:
-        raw_recs = _call_compatible(
-            today.recommended_spots,
-            (saved_spots, saved_catches, cur_now),
-            {
-                "clarity": clarity_level,
-                "species": selected,
-                "profiles": {n: SPECIES_DB[n] for n in selected},
-                "center": (float(lat), float(lon)),
-                "max_dist_nm": float(radius_nm),
-            },
-        )
-        recs, rec_notes = _normalize_recs(raw_recs)
-    except Exception as e:
-        recs, rec_notes = [], [
-            f"Recommended spots could not be computed ({type(e).__name__}: {str(e)[:120]})."
-        ]
-
-    left, right = st.columns([3, 2])
-
-    with left:
-        zone_species = species_name
-        if show_zones:
-            if len(selected) > 1:
-                zone_species = st.selectbox("Search zones for", selected, key="zones_species")
-            st.subheader(f"Spots and estimated search zones: {SPECIES_DB[zone_species].common_name}")
-        else:
-            st.subheader("Saved spots and today's recommended spots")
-        zs = scored[zone_species]["summary"]
-        heat_points = _organic_heat_points(
-            spots=scored[zone_species]["spots"],
-            center_lat=float(lat), center_lon=float(lon), radius_nm=float(radius_nm),
-        ) if show_zones else []
-        fit_all = st.checkbox(
-            "Zoom out to show every saved spot", key="fit_all_spots",
-            help="Every saved and imported spot is always on the map. Turn this on to zoom out "
-                 "so spots outside the starting view are visible without panning.",
-        )
-        map_kwargs = {
-            "lat": float(lat),
-            "lon": float(lon),
-            "radius_nm": float(radius_nm),
-            "heat_points": heat_points,
-            "top_spots": zs["ranked"] if show_zones else [],
-            "marked_spots": saved_spots,
-            "spots": saved_spots,
-            "catches": saved_catches,
-            "recommended": recs,
-            "recommended_spots": recs,
-            "fit_all": fit_all,
-        }
-        try:
-            fmap = _call_compatible(build_map, (), map_kwargs)
-        except Exception as e:
-            st.warning(f"Map render fallback ({type(e).__name__}: {str(e)[:120]}).")
-            fmap = _call_compatible(build_map, (), {"lat": float(lat), "lon": float(lon)})
-
-        st_folium(fmap, height=560, use_container_width=True, key="cond_main_map",
-                  returned_objects=[])
-        if saved_err:
-            st.warning(saved_err)
-        cap = [
-            f"Small gray dots are your {len(saved_spots)} saved and imported spots "
-            f"(background, all shown). Large amber dots are today's {len(recs)} recommended spots "
-            f"within {radius_nm:g} NM of the map center (the Search radius slider sets how far "
-            "recommendations reach), scored from structure type, today's weather and tide, "
-            f"your catch history and the species you picked ({', '.join(selected)})."
-        ]
-        if show_zones:
-            cap.append("Orange markers are the experimental top 5 condition zones; the heat map "
-                       "(layer menu) is not surveyed structure or fish.")
-        st.caption(" ".join(cap))
-        if not recs:
-            st.info("No recommended spots for today. " + " ".join(rec_notes)
-                    if rec_notes else "No recommended spots qualify for today's conditions.")
-        elif rec_notes:
-            st.caption(" ".join(rec_notes))
-        if recs:
-            with st.expander("Why these spots today"):
-                for i, r in enumerate(recs, start=1):
-                    st.markdown(
-                        f"**#{i} {r['name']}** · score {r['score']}"
-                        + (f" · {r['structure']}" if r["structure"] else " · from catch history")
-                    )
-                    if r["why"]:
-                        st.markdown("- Why: " + "; ".join(r["why"]))
-                    if r["species"]:
-                        st.markdown("- Caught here: " + ", ".join(r["species"]))
-                    if r["baits"]:
-                        st.markdown("- Worked in similar conditions: " + "; ".join(r["baits"]))
-
-    with right:
-        if len(selected) == 1:
-            st.subheader(profile.common_name)
-            _species_panel(profile, scored[species_name]["summary"], show_zones)
-        else:
-            st.subheader("Selected species")
-            tabs = st.tabs([SPECIES_DB[n].common_name for n in selected])
-            for tab, n in zip(tabs, selected):
-                with tab:
-                    _species_panel(SPECIES_DB[n], scored[n]["summary"], show_zones)
-
-    if show_zones:
-        st.subheader(f"Top 5 search zones: {SPECIES_DB[zone_species].common_name}")
-        st.dataframe(
-            [
-                {
-                    "Rank": i,
-                    "Score": sp["score"],
-                    "Structure type to look for": sp["structure"],
-                    "Direction": sp["cardinal"],
-                    "Distance (NM)": sp["dist_nm"],
-                    "Typical depth (ft)": sp["depth_ft"],
-                    "Lat": sp["lat"],
-                    "Lon": sp["lon"],
-                }
-                for i, sp in enumerate(zs["ranked"], start=1)
-            ],
-            width="stretch",
-            hide_index=True,
-        )
-
-    fc_profile = profile
-    if len(selected) > 1:
-        fc_profile = SPECIES_DB[st.selectbox("Forecast for", selected, key="forecast_species")]
-    forecast_section(
-        profile=fc_profile,
-        hourly=hourly,
-        lat=float(lat),
-        lon=float(lon),
-        moon_phase=moon_phase,
-        fresh=fresh,
-        tide_info=tide_info,
-        tide_manual=not fresh and tide_input.startswith("Manual"),
-        light_manual=not light_input.startswith("Auto"),
-        now_utc=now_utc,
-        tz=tz,
-        tz_name=tz_name,
-    )
-
-
-main()
+            lat=active_lat, lon=active_lon, radius_nm=float(radius_nm), base=base,
+            cur=cur_now, temp_key=temp_key, temp_f=temp
