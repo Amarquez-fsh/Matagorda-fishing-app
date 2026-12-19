@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
-import inspect
 import math
 from typing import Any
 
@@ -14,16 +13,17 @@ from streamlit_js_eval import get_geolocation
 
 from fishing import catchlog, daily, net, today
 from fishing.astro import moon_phase_name, suggest_light_window, suggest_tide_cycle, sun_summary
-from fishing.catch_ui import render_action_buttons, render_catch_page, render_saved_map
-from fishing.constants import DEFAULT_LAT, DEFAULT_LON, LIGHT_WINDOWS, MOON_PHASES, TIDE_CYCLES, WEATHER_PROVIDER
+from fishing.catch_ui import render_action_buttons, render_catch_page
+from fishing.constants import LIGHT_WINDOWS, MOON_PHASES, TIDE_CYCLES, WEATHER_PROVIDER
+from fishing.coords import DEFAULT_COORDS, valid_coords as _valid_coords
 from fishing.forecast import WINDOWS, best_times, hourly_feeding, window_summary
 from fishing.formatting import fmt_duration, fmt_hour, fmt_local, fmt_or_unavail, viewer_tz
-from fishing.geo import cardinal, norm_deg, offset_nm
+from fishing.geo import cardinal, offset_nm
 from fishing.import_ui import render_import_page
 from fishing.mapview import build_map
 from fishing.models import Reading
 from fishing.noaa import MAX_MEASURED_TEMP_NM, fetch_noaa, fetch_tide_events
-from fishing.scoring import TEMP_SOURCE_LABEL, generate_all_candidate_spots, summarize_species
+from fishing.scoring import TEMP_SOURCE_LABEL
 from fishing.species import SPECIES_DB
 from fishing.weather import compute_trends, fetch_conditions, fetch_hourly, forecast_hours, trend_notes
 from fishing.weekly import render_weekly_page
@@ -35,43 +35,56 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Sidebar widget keys on the conditions page. Streamlit forgets a widget's value when the
-# widget is not drawn (as on the catch-log page), so these are re-saved on every catch-log run.
+# Sidebar / page widget keys on the conditions page. Streamlit forgets a widget's value when
+# the widget is not drawn (as on the catch-log page), so these are re-saved on every
+# catch-log / import run.
 _CONDITIONS_KEYS = (
     "lat", "lon", "mode", "species_Saltwater Mode", "species_Freshwater Mode", "zone",
     "force_salt", "place_query", "use_gps", "radius", "use_wt", "wt_val", "moon",
     "tide_input", "tide_state", "tide_cycle", "light_input", "light", "clarity",
     "show_zones", "fit_all_spots", "last_valid_coords",
+    "zones_species", "forecast_species", "weekly_species",
 )
 
 
-def _valid_coords(lat_v: Any, lon_v: Any) -> bool:
-    try:
-        la, lo = float(lat_v), float(lon_v)
-    except (TypeError, ValueError):
-        return False
-    if not (math.isfinite(la) and math.isfinite(lo)):
-        return False
-    if not (-90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0):
-        return False
-    if abs(la) >= 89.9 or abs(lo) >= 179.9:
-        return False
-    return True
-
-
-def _resolve_active_coords(lat_v: Any, lon_v: Any) -> tuple[float, float, bool]:
-    if _valid_coords(lat_v, lon_v):
-        coords = (float(lat_v), float(lon_v))
-        st.session_state["last_valid_coords"] = coords
-        return coords[0], coords[1], False
+# ------------------------------------------------------------------ coordinates
+def _last_valid() -> tuple[float, float]:
     last = st.session_state.get("last_valid_coords")
     if isinstance(last, (tuple, list)) and len(last) == 2 and _valid_coords(last[0], last[1]):
-        return float(last[0]), float(last[1]), True
-    fallback_lat = float(DEFAULT_LAT) if _valid_coords(DEFAULT_LAT, DEFAULT_LON) else 28.6689
-    fallback_lon = float(DEFAULT_LON) if _valid_coords(DEFAULT_LAT, DEFAULT_LON) else -95.9431
-    return fallback_lat, fallback_lon, True
+        return float(last[0]), float(last[1])
+    return DEFAULT_COORDS
 
 
+def _prepare_coords_state() -> str | None:
+    """Runs BEFORE the lat/lon widgets exist, the only moment their keys may be written.
+
+    Applies a pending reset (set by a previous run that found bad coordinates), repairs
+    stale/invalid values, and seeds defaults. Returns a notice when recovering."""
+    ss = st.session_state
+    ss["last_valid_coords"] = _last_valid()
+    pending = bool(ss.pop("_reset_coords_pending", False))
+    notice = ss.pop("_coords_notice", None)
+    bad = None
+    if "lat" in ss and "lon" in ss and not _valid_coords(ss["lat"], ss["lon"]):
+        bad = (ss["lat"], ss["lon"])
+    if pending or bad is not None or "lat" not in ss or "lon" not in ss:
+        ss["lat"], ss["lon"] = ss["last_valid_coords"]
+    if bad is not None:
+        la, lo = ss["last_valid_coords"]
+        return (f"({bad[0]}, {bad[1]}) is outside the usable range (poles, ±180° and "
+                f"non-numbers are rejected). Showing the last valid area ({la:.4f}, {lo:.4f}).")
+    if pending:
+        return notice or "Coordinates were out of range, so the last valid area is shown."
+    return None
+
+
+def _pick_species(label: str, options: list[str], key: str) -> str:
+    if st.session_state.get(key) not in options:
+        st.session_state.pop(key, None)
+    return st.selectbox(label, options, key=key)
+
+
+# ------------------------------------------------------------------ helpers
 def _organic_hash(seed: str) -> float:
     digest = hashlib.sha256(seed.encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big") / float(2**64)
@@ -134,17 +147,6 @@ def _num(v: float | None, fmt: str = ".0f") -> str:
     return "n/a" if v is None else format(v, fmt)
 
 
-def _call_compatible(fn: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-    sig = inspect.signature(fn)
-    accepts_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-    filtered = kwargs if accepts_var_kw else {
-        k: v for k, v in kwargs.items() if k in sig.parameters
-    }
-    return fn(*args, **filtered)
-
-
 def _normalize_recs(raw: Any) -> tuple[list[dict[str, Any]], list[str]]:
     if isinstance(raw, tuple) and len(raw) == 2:
         recs_raw, notes_raw = raw
@@ -158,14 +160,17 @@ def _normalize_recs(raw: Any) -> tuple[list[dict[str, Any]], list[str]]:
         spot = item.get("spot") if isinstance(item.get("spot"), dict) else {}
         lat = item.get("lat", spot.get("lat"))
         lon = item.get("lon", spot.get("lon"))
+        if not _valid_coords(lat, lon):
+            continue
         recs.append(
             {
                 **item,
-                "lat": lat,
-                "lon": lon,
+                "lat": float(lat),
+                "lon": float(lon),
                 "name": item.get("name") or spot.get("name") or "Recommended spot",
                 "score": item.get("score", 0),
                 "structure": item.get("structure") or spot.get("structure") or "",
+                "kind": item.get("kind") or "spot",
                 "why": list(item.get("why") or []),
                 "species": list(item.get("species") or []),
                 "baits": list(item.get("baits") or []),
@@ -188,6 +193,7 @@ def forecast_section(
     now_utc: datetime,
     tz: Any,
     tz_name: str,
+    quiet: bool = False,
 ) -> None:
     """Next 3 / 6 / 12 hours: feeding outlook and best times. Reuses the hourly Open-Meteo
     series, the NOAA tide predictions and the computed sun position already fetched above."""
@@ -212,7 +218,7 @@ def forecast_section(
                 tide_events = fetch_tide_events(tide_info["station_id"], now_utc)
             except Exception as e:
                 reason = f"NOAA tide predictions could not be loaded ({net.short_err(e)})"
-        if tide_events is None:
+        if tide_events is None and not quiet:
             st.info(
                 f"Tide is left out of the forecast scores because {reason}. A manual tide "
                 "choice describes right now only, so it is not projected onto later hours."
@@ -309,18 +315,21 @@ def forecast_section(
 
 def _load_saved() -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """Marked spots (including imported ones) and logged catches, via the catch-log helpers.
+    ALL valid spots are returned: the Search radius slider never filters what is drawn.
     A database problem returns empty lists plus a message instead of crashing the page."""
     try:
         spots = catchlog.list_spots() or []
         catches = catchlog.list_catches() or []
         valid_spots: list[dict[str, Any]] = []
         for s in spots:
-            if not isinstance(s, dict):
-                continue
-            if not _valid_coords(s.get("lat"), s.get("lon")):
+            if not isinstance(s, dict) or not _valid_coords(s.get("lat"), s.get("lon")):
                 continue
             valid_spots.append({**s, "lat": float(s["lat"]), "lon": float(s["lon"])})
-        valid_catches = [c for c in catches if isinstance(c, dict)]
+        valid_catches = [
+            {**c, "lat": float(c["lat"]), "lon": float(c["lon"])}
+            for c in catches
+            if isinstance(c, dict) and _valid_coords(c.get("lat"), c.get("lon"))
+        ]
         return valid_spots, valid_catches, None
     except Exception as e:
         return [], [], f"Saved spots and catches could not be loaded ({net.short_err(e)})."
@@ -368,6 +377,7 @@ def _species_panel(profile: Any, summary: dict[str, Any], show_zones: bool) -> N
     st.markdown(f"**Structure types it favors:** {', '.join(summary['structures'])}")
 
 
+# ------------------------------------------------------------------ main
 def main() -> None:
     page = st.sidebar.radio(
         "Page",
@@ -375,6 +385,9 @@ def main() -> None:
          "Catch log & learned spots", "Import spots"],
         key="page",
     )
+    # Must run before ANY lat/lon widget is created on this run.
+    coords_notice = _prepare_coords_state()
+
     if page.startswith("Catch") or page == "Import spots":
         for k in _CONDITIONS_KEYS:
             if k in st.session_state:
@@ -395,14 +408,6 @@ def main() -> None:
     )
     render_action_buttons()
 
-    init_lat, init_lon, _ = _resolve_active_coords(
-        st.session_state.get("lat"), st.session_state.get("lon")
-    )
-    if "lat" not in st.session_state:
-        st.session_state["lat"] = init_lat
-    if "lon" not in st.session_state:
-        st.session_state["lon"] = init_lon
-
     sb = st.sidebar
     sb.header("Setup")
 
@@ -411,11 +416,20 @@ def main() -> None:
     species_names = [
         n for n, p in SPECIES_DB.items() if (p.category == "Freshwater") == fresh
     ]
-    selected = sb.multiselect(
-        "Target species (pick one or more)", species_names, default=species_names[:1],
-        key=f"species_{mode}",
-    )
-    if not selected:
+
+    # Multi-select that survives mode switches and page switches. The widget has no
+    # `default`; its state is seeded here (before it exists) from a per-mode shadow copy.
+    skey = f"species_{mode}"
+    shadow = st.session_state.setdefault("_species_saved", {})
+    if skey not in st.session_state:
+        keep = [n for n in shadow.get(mode, []) if n in species_names]
+        st.session_state[skey] = keep or species_names[:1]
+    else:
+        st.session_state[skey] = [n for n in st.session_state[skey] if n in species_names]
+    selected = sb.multiselect("Target species (pick one or more)", species_names, key=skey)
+    if selected:
+        shadow[mode] = list(selected)
+    else:
         sb.warning(f"Pick at least one species. Showing {species_names[0]} for now.")
         selected = species_names[:1]
     species_name = selected[0]
@@ -447,11 +461,13 @@ def main() -> None:
             )
             resp.raise_for_status()
             results = (resp.json() or {}).get("results") or []
-            if results:
+            if results and _valid_coords(results[0].get("latitude"), results[0].get("longitude")):
                 best = results[0]
+                # Legal: the lat/lon widgets have not been created yet on this run.
                 st.session_state["lat"] = float(best["latitude"])
                 st.session_state["lon"] = float(best["longitude"])
-                st.session_state["last_valid_coords"] = (float(best["latitude"]), float(best["longitude"]))
+                st.session_state["last_valid_coords"] = (
+                    float(best["latitude"]), float(best["longitude"]))
                 sb.success(
                     f"Set to {best.get('name')}"
                     + (f", {best.get('admin1')}" if best.get("admin1") else "")
@@ -467,25 +483,36 @@ def main() -> None:
         if coords and _valid_coords(coords.get("latitude"), coords.get("longitude")):
             st.session_state["lat"] = float(coords["latitude"])
             st.session_state["lon"] = float(coords["longitude"])
-            st.session_state["last_valid_coords"] = (float(coords["latitude"]), float(coords["longitude"]))
+            st.session_state["last_valid_coords"] = (
+                float(coords["latitude"]), float(coords["longitude"]))
         else:
             sb.info("Waiting for browser location permission...")
-    lat = sb.number_input("Latitude", -90.0, 90.0, key="lat", format="%.4f", step=0.01)
-    lon = sb.number_input("Longitude", -180.0, 180.0, key="lon", format="%.4f", step=0.01)
-    radius_nm = sb.slider("Search radius (NM)", 0.5, 25.0, 5.0, 0.5, key="radius")
+    lat = sb.number_input("Latitude", min_value=-90.0, max_value=90.0, key="lat",
+                          format="%.4f", step=0.01)
+    lon = sb.number_input("Longitude", min_value=-180.0, max_value=180.0, key="lon",
+                          format="%.4f", step=0.01)
+    radius_nm = sb.slider("Search radius (NM)", 0.5, 25.0, 5.0, 0.5, key="radius",
+                          help="Sets how far today's recommendations reach. Every saved and "
+                               "imported spot is always drawn on the map.")
+
+    # Bad coordinates are NEVER written back to lat/lon here (the widgets exist now).
+    # Flag the reset, and apply it at the top of the next run.
+    if not _valid_coords(lat, lon):
+        st.session_state["_reset_coords_pending"] = True
+        st.session_state["_coords_notice"] = (
+            f"({lat}, {lon}) is outside the usable range (poles, ±180° and non-numbers are "
+            "rejected). Showing the last valid area.")
+        st.rerun()
+    st.session_state["last_valid_coords"] = (float(lat), float(lon))
+    active_lat, active_lon = float(lat), float(lon)
+    using_fallback_coords = coords_notice is not None
+    if coords_notice:
+        sb.warning(coords_notice)
+
     show_zones = sb.checkbox(
         "Show estimated search zones (experimental)", value=False, key="show_zones",
         help="Auto-generated from weather and tide only. They are NOT spots you saved.",
     )
-
-    active_lat, active_lon, using_fallback_coords = _resolve_active_coords(lat, lon)
-    if using_fallback_coords:
-        st.session_state["lat"] = active_lat
-        st.session_state["lon"] = active_lon
-        sb.caption(
-            f"Showing last valid area ({active_lat:.4f}, {active_lon:.4f}) instead of "
-            f"out-of-range coordinates ({float(lat):.4f}, {float(lon):.4f})."
-        )
 
     sb.subheader("Water temperature")
     use_wt = sb.checkbox("I know the water temperature", key="use_wt")
@@ -550,10 +577,16 @@ def main() -> None:
     else:
         light_window, light_kind = light_manual, "user-entered"
 
-    visible_errors = {
-        k: v for k, v in errors.items()
-        if not (using_fallback_coords and k.startswith("marine-"))
-    }
+    def _suppress(k: str, v: Any) -> bool:
+        low_k, low_v = str(k).lower(), str(v).lower()
+        if low_k.startswith("marine-") and (using_fallback_coords or "400" in low_v):
+            return True  # marine API has no grid cell here; values already show Unavailable
+        if using_fallback_coords and ("noaa" in low_k or "tide" in low_k
+                                      or "noaa" in low_v or "tide" in low_v):
+            return True
+        return False
+
+    visible_errors = {k: v for k, v in errors.items() if not _suppress(k, v)}
     if visible_errors:
         st.warning(
             "Some data requests failed or returned nothing. Affected values are shown as "
@@ -584,9 +617,9 @@ def main() -> None:
     elif not fresh and measured and (measured[0].distance_nm or 0) <= MAX_MEASURED_TEMP_NM:
         temp_f, temp_key = float(measured[0].value), "MEAS"  # type: ignore[arg-type]
         temp_note = measured[0].note
-    elif not fresh and val["sst_f"] is not None:
+    elif not fresh and val.get("sst_f") is not None:
         temp_f, temp_key, temp_note = float(val["sst_f"]), "SST", "Model grid cell"
-    elif val["air_temp_f"] is not None:
+    elif val.get("air_temp_f") is not None:
         temp_f, temp_key, temp_note = float(val["air_temp_f"]), "AIR", "Air temperature proxy"
     else:
         temp_f, temp_key, temp_note = None, "NONE", ""
@@ -631,7 +664,7 @@ def main() -> None:
             st.stop()
         wk_profile = profile
         if len(selected) > 1:
-            wk_name = st.selectbox("Species for the feeding scores", selected, key="weekly_species")
+            wk_name = _pick_species("Species for the feeding scores", selected, "weekly_species")
             wk_profile = SPECIES_DB[wk_name]
         render_weekly_page(
             profile=wk_profile,
@@ -768,7 +801,8 @@ def main() -> None:
             )
         else:
             t1.metric("Tide stage", "Unavailable")
-            st.caption("No NOAA tide prediction available for this location right now.")
+            if not using_fallback_coords:
+                st.caption("No NOAA tide prediction available for this location right now.")
         mr1, mr2, mr3 = st.columns(3)
         for col, key, unit, fmt in (
             (mr1, "coops_wtmp_f", "°F", ".0f"),
@@ -861,16 +895,15 @@ def main() -> None:
             )
 
     try:
-        raw_recs = _call_compatible(
-            today.recommended_spots,
-            (saved_spots, saved_catches, cur_now),
-            {
-                "clarity": clarity_level,
-                "species": selected,
-                "profiles": {n: SPECIES_DB[n] for n in selected},
-                "center": (active_lat, active_lon),
-                "max_dist_nm": float(radius_nm),
-            },
+        raw_recs = today.recommended_spots(
+            saved_spots,
+            saved_catches,
+            cur_now,
+            clarity=clarity_level,
+            species=selected,
+            profiles={n: SPECIES_DB[n] for n in selected},
+            center=(active_lat, active_lon),
+            max_dist_nm=float(radius_nm),
         )
         recs, rec_notes = _normalize_recs(raw_recs)
     except Exception as e:
@@ -884,7 +917,7 @@ def main() -> None:
         zone_species = species_name
         if show_zones:
             if len(selected) > 1:
-                zone_species = st.selectbox("Search zones for", selected, key="zones_species")
+                zone_species = _pick_species("Search zones for", selected, "zones_species")
             st.subheader(f"Spots and estimated search zones: {SPECIES_DB[zone_species].common_name}")
         else:
             st.subheader("Saved spots and today's recommended spots")
@@ -898,24 +931,38 @@ def main() -> None:
             help="Every saved and imported spot is always on the map. Turn this on to zoom out "
                  "so spots outside the starting view are visible without panning.",
         )
-        map_kwargs = {
-            "lat": active_lat,
-            "lon": active_lon,
-            "radius_nm": float(radius_nm),
-            "heat_points": heat_points,
-            "top_spots": zs["ranked"] if show_zones else [],
-            "marked_spots": saved_spots,
-            "spots": saved_spots,
-            "catches": saved_catches,
-            "recommended": recs,
-            "recommended_spots": recs,
-            "fit_all": fit_all,
-        }
-        try:
-            fmap = _call_compatible(build_map, (), map_kwargs)
-        except Exception as e:
-            st.warning(f"Map render fallback ({type(e).__name__}: {str(e)[:120]}).")
-            fmap = _call_compatible(build_map, (), {"lat": active_lat, "lon": active_lon})
+
+        # Rebuild the Folium map only when its CONTENT changes, so zoom and pan survive
+        # unrelated reruns (sidebar widgets, forecast tabs, etc.).
+        sig = hashlib.sha1(repr((
+            round(active_lat, 4), round(active_lon, 4), bool(fit_all),
+            [(s.get("id"), round(s["lat"], 5), round(s["lon"], 5)) for s in saved_spots],
+            [c.get("id") for c in saved_catches],
+            [(round(r["lat"], 5), round(r["lon"], 5), r["score"]) for r in recs],
+            [(round(z["lat"], 4), round(z["lon"], 4), z["score"]) for z in zs["ranked"][:5]]
+            if show_zones else None,
+            hashlib.sha1(repr(heat_points).encode()).hexdigest() if show_zones else None,
+        )).encode()).hexdigest()
+        cached = st.session_state.get("_main_map")
+        if cached and cached[0] == sig:
+            fmap = cached[1]
+        else:
+            try:
+                fmap = build_map(
+                    lat=active_lat,
+                    lon=active_lon,
+                    radius_nm=float(radius_nm),
+                    heat_points=heat_points,
+                    top_spots=zs["ranked"] if show_zones else [],
+                    marked_spots=saved_spots,  # ALL spots, independent of the radius slider
+                    catches=saved_catches,
+                    recommended=recs,
+                    fit_all=fit_all,
+                )
+            except Exception as e:
+                st.warning(f"Map render fallback ({type(e).__name__}: {str(e)[:120]}).")
+                fmap = build_map(lat=active_lat, lon=active_lon)
+            st.session_state["_main_map"] = (sig, fmap)
 
         st_folium(fmap, height=560, use_container_width=True, key="cond_main_map",
                   returned_objects=[])
@@ -923,10 +970,10 @@ def main() -> None:
             st.warning(saved_err)
         cap = [
             f"Small gray dots are your {len(saved_spots)} saved and imported spots "
-            f"(background, all shown). Large amber dots are today's {len(recs)} recommended spots "
-            f"within {radius_nm:g} NM of the map center (the Search radius slider sets how far "
-            "recommendations reach), scored from structure type, today's weather and tide, "
-            f"your catch history and the species you picked ({', '.join(selected)})."
+            f"(background, all shown). Larger amber dots are today's {len(recs)} recommended "
+            f"spots within {radius_nm:g} NM of the map center (the Search radius slider sets "
+            "how far recommendations reach), scored from structure type, today's weather and "
+            f"tide, your catch history and the species you picked ({', '.join(selected)})."
         ]
         if show_zones:
             cap.append("Orange markers are the experimental top 5 condition zones; the heat map "
@@ -984,7 +1031,7 @@ def main() -> None:
 
     fc_profile = profile
     if len(selected) > 1:
-        fc_profile = SPECIES_DB[st.selectbox("Forecast for", selected, key="forecast_species")]
+        fc_profile = SPECIES_DB[_pick_species("Forecast for", selected, "forecast_species")]
     forecast_section(
         profile=fc_profile,
         hourly=hourly,
@@ -998,6 +1045,7 @@ def main() -> None:
         now_utc=now_utc,
         tz=tz,
         tz_name=tz_name,
+        quiet=using_fallback_coords,
     )
 
 
