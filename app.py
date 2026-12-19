@@ -11,7 +11,7 @@ import streamlit as st
 from streamlit_folium import st_folium
 from streamlit_js_eval import get_geolocation
 
-from fishing import net
+from fishing import catchlog, daily, net, today
 from fishing.astro import moon_phase_name, suggest_light_window, suggest_tide_cycle, sun_summary
 from fishing.catch_ui import render_action_buttons, render_catch_page, render_saved_map
 from fishing.constants import DEFAULT_LAT, DEFAULT_LON, LIGHT_WINDOWS, MOON_PHASES, TIDE_CYCLES, WEATHER_PROVIDER
@@ -37,7 +37,7 @@ st.set_page_config(
 # Sidebar widget keys on the conditions page. Streamlit forgets a widget's value when the
 # widget is not drawn (as on the catch-log page), so these are re-saved on every catch-log run.
 _CONDITIONS_KEYS = (
-    "lat", "lon", "mode", "species", "zone", "force_salt", "place_query", "use_gps", "radius",
+    "lat", "lon", "mode", "species_Saltwater Mode", "species_Freshwater Mode", "zone", "force_salt", "place_query", "use_gps", "radius",
     "use_wt", "wt_val", "moon", "tide_input", "tide_state", "tide_cycle", "light_input",
     "light", "clarity", "show_zones",
 )
@@ -238,11 +238,63 @@ def forecast_section(
     )
 
 
+def _load_saved() -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """Marked spots (including imported ones) and logged catches, via the catch-log helpers.
+    A database problem returns empty lists plus a message instead of crashing the page."""
+    try:
+        return catchlog.list_spots(), catchlog.list_catches(), None
+    except Exception as e:
+        return [], [], f"Saved spots and catches could not be loaded ({net.short_err(e)})."
+
+
+def _species_panel(profile: Any, summary: dict[str, Any], show_zones: bool) -> None:
+    """Details for one species: scores, tackle, why, forage, structure."""
+    st.caption(f"{profile.scientific_name} · {profile.category}")
+    m1, m2, m3 = st.columns(3)
+    hs = summary["habitat_suitability"]
+    m1.metric("Habitat fit", "Unknown" if hs is None else f"{hs}%")
+    m2.metric("Feeding", f"{summary['feeding_activity']}% ({summary['activity_label']})")
+    m3.metric("Confidence", f"{summary['confidence']}%")
+    st.caption(
+        "Confidence reflects data availability and is capped at 60% until real habitat "
+        "data is added."
+    )
+    if show_zones:
+        top = summary["top"]
+        st.markdown(
+            f"**Top-scoring zone:** {top['cardinal']} of center, {top['dist_nm']} NM "
+            f"({top['lat']:.4f}, {top['lon']:.4f}). Look for "
+            f"{top['structure'].lower()}; typical depth about {top['depth_ft']} ft "
+            "(species-range estimate, not a depth reading)."
+        )
+    st.markdown(
+        "**Recommended tackle**" + (" (stained / windy)" if summary["is_stained"] else " (clear)")
+    )
+    t = summary["tackle"]
+    st.markdown(
+        f"- **Lure/bait:** {t['bait_lure']}\n"
+        f"- **Color:** {t['color']}\n"
+        f"- **Size/weight:** {t['size_weight']}\n"
+        f"- **Presentation:** {t['presentation']}"
+    )
+    st.markdown("**Why**")
+    for line in summary["why"]:
+        st.markdown(f"- {line}")
+    if summary["notes"]:
+        st.markdown("**Context (not part of the score)**")
+        for line in summary["notes"]:
+            st.markdown(f"- {line}")
+    st.markdown(f"**Typical forage for this species:** {', '.join(summary['forage'])}")
+    st.caption("Forage is species knowledge, not an observation of bait at this location.")
+    st.markdown(f"**Structure types it favors:** {', '.join(summary['structures'])}")
+
+
 def main() -> None:
     # ---- page switch: conditions & forecast (below) vs. catch log ----------
     page = st.sidebar.radio(
         "Page",
-        ["Conditions & forecast", "Weekly forecast", "Catch log & learned spots", "Import spots"],
+        ["Conditions & forecast", "Weekly forecast", "Daily report",
+         "Catch log & learned spots", "Import spots"],
         key="page",
     )
     if page.startswith("Catch") or page == "Import spots":
@@ -255,6 +307,7 @@ def main() -> None:
             render_catch_page()
         return
     weekly = page == "Weekly forecast"
+    report = page == "Daily report"
 
     st.title("Saltwater & Freshwater Fishing Intelligence")
     st.caption(
@@ -277,7 +330,14 @@ def main() -> None:
     species_names = [
         n for n, p in SPECIES_DB.items() if (p.category == "Freshwater") == fresh
     ]
-    species_name = sb.selectbox("Target species", species_names, key="species")
+    selected = sb.multiselect(
+        "Target species (pick one or more)", species_names, default=species_names[:1],
+        key=f"species_{mode}",  # separate state per mode so switching never keeps invalid picks
+    )
+    if not selected:
+        sb.warning(f"Pick at least one species. Showing {species_names[0]} for now.")
+        selected = species_names[:1]
+    species_name = selected[0]            # primary species: first one picked
     profile = SPECIES_DB[species_name]
 
     saltwater_zone = "Bay / Inshore"
@@ -406,14 +466,83 @@ def main() -> None:
             + "; ".join(f"{k}: {v}" for k, v in errors.items())
         )
 
+    # ---- effective tide inputs -------------------------------------------
+    tide_source_note = ""
+    if fresh:
+        tide_state, tide_cycle = "N/A", "N/A"
+    elif tide_input.startswith("Auto") and tide_info:
+        tide_state, tide_cycle = tide_info["state"], tide_info["cycle"]
+        tide_source_note = "NOAA prediction"
+    else:
+        tide_state, tide_cycle = tide_state_manual, tide_cycle_manual
+        tide_source_note = "your manual selection"
+        if tide_input.startswith("Auto"):
+            st.warning("NOAA tide data unavailable: using your manual tide selections.")
+
+    # ---- water temperature choice ----------------------------------------
+    measured = [
+        readings[k]
+        for k in ("coops_wtmp_f", "buoy_wtmp_f")
+        if k in readings and readings[k].value is not None
+    ]
+    measured.sort(key=lambda r: r.distance_nm if r.distance_nm is not None else 1e9)
+    if use_wt and wt_val is not None:
+        temp_f, temp_key, temp_note = float(wt_val), "USER", "Entered by you"
+    elif not fresh and measured and (measured[0].distance_nm or 0) <= MAX_MEASURED_TEMP_NM:
+        temp_f, temp_key = float(measured[0].value), "MEAS"  # type: ignore[arg-type]
+        temp_note = measured[0].note
+    elif not fresh and val["sst_f"] is not None:
+        temp_f, temp_key, temp_note = float(val["sst_f"]), "SST", "Model grid cell"
+    elif val["air_temp_f"] is not None:
+        temp_f, temp_key, temp_note = float(val["air_temp_f"]), "AIR", "Air temperature proxy"
+    else:
+        temp_f, temp_key, temp_note = None, "NONE", ""
+
+    # ---- shared scoring inputs (used by every conditions-style page) -------
+    key_vars = ["wind_speed_mph", "wind_dir_deg", "wind_gusts_mph", "cloud_cover_pct",
+                "precip_in", "pressure_hpa"]
+    if not fresh:
+        key_vars += ["wave_height_m", "ocean_current_kts", "sst_f"]
+    completeness = sum(val.get(k) is not None for k in key_vars) / len(key_vars)
+    base = dict(
+        zone_type=zone["zone"],
+        temp_f=temp_f,
+        wind_mph=val["wind_speed_mph"],
+        gusts_mph=val["wind_gusts_mph"],
+        wind_dir=val["wind_dir_deg"],
+        cloud_pct=val["cloud_cover_pct"],
+        precip_in=val["precip_in"],
+        pressure_hpa=val["pressure_hpa"],
+        tide_state=tide_state,
+        tide_cycle=tide_cycle,
+        moon_phase=moon_phase,
+        light_window=light_window,
+    )
+    saved_spots, saved_catches, saved_err = _load_saved()
+    cur_now = today.current_conditions(
+        water_temp_f=temp_f,
+        air_temp_f=val["air_temp_f"],
+        wind_mph=val["wind_speed_mph"],
+        wind_dir_deg=val["wind_dir_deg"],
+        pressure_d3=trends["pressure_d3"] if trends else None,
+        cloud_pct=val["cloud_cover_pct"],
+        tide_state=None if fresh else tide_state,
+        tide_cycle=None if fresh else tide_cycle,
+        light_window=light_window,
+    )
+
     if weekly:
         getattr(st, zone["level"] if zone["level"] in ("success", "warning", "info") else "info")(
             zone["msg"]
         )
         if not zone["ok"]:
             st.stop()
+        wk_profile = profile
+        if len(selected) > 1:
+            wk_name = st.selectbox("Species for the feeding scores", selected, key="weekly_species")
+            wk_profile = SPECIES_DB[wk_name]
         render_weekly_page(
-            profile=profile,
+            profile=wk_profile,
             hourly=hourly,
             lat=float(lat),
             lon=float(lon),
@@ -423,6 +552,24 @@ def main() -> None:
             now_utc=now_utc,
             tz=tz,
             tz_name=tz_name,
+        )
+        return
+
+    if report:
+        getattr(st, zone["level"] if zone["level"] in ("success", "warning", "info") else "info")(
+            zone["msg"]
+        )
+        if not zone["ok"]:
+            st.stop()
+        daily.render_daily_page(
+            mode=mode, fresh=fresh, selected=selected, all_names=species_names,
+            lat=float(lat), lon=float(lon), radius_nm=float(radius_nm), base=base,
+            cur=cur_now, temp_key=temp_key, temp_f=temp_f, clarity=clarity_level,
+            completeness=completeness, trends=trends, tide_info=tide_info,
+            tide_state=tide_state, val=val, errors=errors, hourly=hourly,
+            moon_phase=moon_phase, light_window=light_window, now_utc=now_utc, tz=tz,
+            saved_spots=saved_spots, saved_catches=saved_catches, saved_err=saved_err,
+            context_notes=trend_notes(trends) if trends else [],
         )
         return
 
@@ -547,38 +694,6 @@ def main() -> None:
             if r and r.value is not None:
                 col.caption(r.note)
 
-    # ---- effective tide inputs -------------------------------------------
-    tide_source_note = ""
-    if fresh:
-        tide_state, tide_cycle = "N/A", "N/A"
-    elif tide_input.startswith("Auto") and tide_info:
-        tide_state, tide_cycle = tide_info["state"], tide_info["cycle"]
-        tide_source_note = "NOAA prediction"
-    else:
-        tide_state, tide_cycle = tide_state_manual, tide_cycle_manual
-        tide_source_note = "your manual selection"
-        if tide_input.startswith("Auto"):
-            st.warning("NOAA tide data unavailable: using your manual tide selections.")
-
-    # ---- water temperature choice ----------------------------------------
-    measured = [
-        readings[k]
-        for k in ("coops_wtmp_f", "buoy_wtmp_f")
-        if k in readings and readings[k].value is not None
-    ]
-    measured.sort(key=lambda r: r.distance_nm if r.distance_nm is not None else 1e9)
-    if use_wt and wt_val is not None:
-        temp_f, temp_key, temp_note = float(wt_val), "USER", "Entered by you"
-    elif not fresh and measured and (measured[0].distance_nm or 0) <= MAX_MEASURED_TEMP_NM:
-        temp_f, temp_key = float(measured[0].value), "MEAS"  # type: ignore[arg-type]
-        temp_note = measured[0].note
-    elif not fresh and val["sst_f"] is not None:
-        temp_f, temp_key, temp_note = float(val["sst_f"]), "SST", "Model grid cell"
-    elif val["air_temp_f"] is not None:
-        temp_f, temp_key, temp_note = float(val["air_temp_f"]), "AIR", "Air temperature proxy"
-    else:
-        temp_f, temp_key, temp_note = None, "NONE", ""
-
     kind_for = {"USER": "user-entered", "MEAS": "measured", "SST": "modeled",
                 "AIR": "estimated", "NONE": "unavailable"}
     extras = [
@@ -641,126 +756,101 @@ def main() -> None:
             "'estimated' are labeled as such."
         )
 
-    # ---- scoring ----------------------------------------------------------
-    key_vars = ["wind_speed_mph", "wind_dir_deg", "wind_gusts_mph", "cloud_cover_pct",
-                "precip_in", "pressure_hpa"]
-    if not fresh:
-        key_vars += ["wave_height_m", "ocean_current_kts", "sst_f"]
-    completeness = sum(val.get(k) is not None for k in key_vars) / len(key_vars)
 
-    common = dict(
-        profile=profile,
-        zone_type=zone["zone"],
-        temp_f=temp_f,
-        wind_mph=val["wind_speed_mph"],
-        gusts_mph=val["wind_gusts_mph"],
-        wind_dir=val["wind_dir_deg"],
-        cloud_pct=val["cloud_cover_pct"],
-        precip_in=val["precip_in"],
-        pressure_hpa=val["pressure_hpa"],
-        tide_state=tide_state,
-        tide_cycle=tide_cycle,
-        moon_phase=moon_phase,
-        light_window=light_window,
-    )
-    spots = generate_all_candidate_spots(
-        center_lat=float(lat), center_lon=float(lon), radius_nm=float(radius_nm), **common
-    )
-    heat_points = _organic_heat_points(
-        spots=spots,
-        center_lat=float(lat),
-        center_lon=float(lon),
-        radius_nm=float(radius_nm),
-    )
-    summary = summarize_species(
-        spots=spots,
-        temp_source=temp_key,
-        clarity_level=clarity_level,
-        data_completeness=completeness,
-        forecast_window="Now (current conditions)",
-        context_notes=trend_notes(trends) if trends else [],
-        **common,
-    )
 
-    if not summary["zone_ok"]:
-        st.warning(
-            f"{profile.common_name} is mainly a {profile.category.lower()} species, which "
-            f"is a poor match for '{zone['zone']}'. Scores are reduced. Change the water "
-            "type if that is wrong."
+    # ---- scoring (every selected species) ---------------------------------
+    scored = daily.score_species(
+        selected, lat=float(lat), lon=float(lon), radius_nm=float(radius_nm), base=base,
+        temp_key=temp_key, clarity=clarity_level, completeness=completeness,
+        notes=trend_notes(trends) if trends else [],
+    )
+    for n in selected:
+        sm = scored[n]["summary"]
+        if not sm["zone_ok"]:
+            pr = SPECIES_DB[n]
+            st.warning(
+                f"{pr.common_name} is mainly a {pr.category.lower()} species, which "
+                f"is a poor match for '{zone['zone']}'. Scores are reduced. Change the water "
+                "type if that is wrong."
+            )
+
+    try:
+        recs, rec_notes = today.recommended_spots(
+            saved_spots, saved_catches, cur_now,
+            clarity=clarity_level, species=selected,
+            profiles={n: SPECIES_DB[n] for n in selected},
+            center=(float(lat), float(lon)), max_dist_nm=float(radius_nm),
         )
+    except Exception as e:  # the map must still draw if scoring fails
+        recs, rec_notes = [], [f"Recommended spots could not be computed ({type(e).__name__})."]
 
     # ---- layout -----------------------------------------------------------
     left, right = st.columns([3, 2])
 
     with left:
+        zone_species = species_name
         if show_zones:
-            st.subheader(f"Estimated search zones: {profile.common_name}")
-            fmap = build_map(
-                lat=float(lat),
-                lon=float(lon),
-                radius_nm=float(radius_nm),
-                heat_points=heat_points,
-                top_spots=summary["ranked"],
-            )
-            st_folium(fmap, height=560, use_container_width=True, returned_objects=[])
-            st.caption(
-                "Heat map = condition scores on a grid around the search center (wind, tide, "
-                "light, temperature). It does NOT show surveyed structure, depth or fish. "
-                "Orange markers are the top 5 zones. Scores use current conditions only."
-            )
+            if len(selected) > 1:
+                zone_species = st.selectbox("Search zones for", selected, key="zones_species")
+            st.subheader(f"Spots and estimated search zones: {SPECIES_DB[zone_species].common_name}")
         else:
-            st.subheader("Your spots and catches")
-            render_saved_map(float(lat), float(lon), zoom=11, key="cond_saved_map")
+            st.subheader("Saved spots and today's recommended spots")
+        zs = scored[zone_species]["summary"]
+        heat_points = _organic_heat_points(
+            spots=scored[zone_species]["spots"],
+            center_lat=float(lat), center_lon=float(lon), radius_nm=float(radius_nm),
+        ) if show_zones else []
+        fmap = build_map(
+            lat=float(lat),
+            lon=float(lon),
+            radius_nm=float(radius_nm),
+            heat_points=heat_points,
+            top_spots=zs["ranked"] if show_zones else [],
+            marked_spots=saved_spots,
+            catches=saved_catches,
+            recommended=recs,
+        )
+        st_folium(fmap, height=560, use_container_width=True, key="cond_main_map",
+                  returned_objects=[])
+        if saved_err:
+            st.warning(saved_err)
+        cap = [
+            f"Small gray dots are your {len(saved_spots)} saved and imported spots "
+            f"(background). Large amber dots are today's {len(recs)} recommended spots within "
+            f"{radius_nm:g} NM, scored from structure type, today's weather and tide, your "
+            f"catch history and the species you picked ({', '.join(selected)})."
+        ]
+        if show_zones:
+            cap.append("Orange markers are the experimental top 5 condition zones; the heat map "
+                       "(layer menu) is not surveyed structure or fish.")
+        st.caption(" ".join(cap) + " " + " ".join(rec_notes))
+        if recs:
+            with st.expander("Why these spots today"):
+                for i, r in enumerate(recs, start=1):
+                    st.markdown(
+                        f"**#{i} {r['name']}** · score {r['score']}"
+                        + (f" · {r['structure']}" if r["structure"] else " · from catch history")
+                    )
+                    if r["why"]:
+                        st.markdown("- Why: " + "; ".join(r["why"]))
+                    if r["species"]:
+                        st.markdown("- Caught here: " + ", ".join(r["species"]))
+                    if r["baits"]:
+                        st.markdown("- Worked in similar conditions: " + "; ".join(r["baits"]))
 
     with right:
-        st.subheader(profile.common_name)
-        st.caption(f"{profile.scientific_name} · {profile.category}")
-
-        m1, m2, m3 = st.columns(3)
-        hs = summary["habitat_suitability"]
-        m1.metric("Habitat fit", "Unknown" if hs is None else f"{hs}%")
-        m2.metric("Feeding", f"{summary['feeding_activity']}% ({summary['activity_label']})")
-        m3.metric("Confidence", f"{summary['confidence']}%")
-        st.caption(
-            "Confidence reflects data availability and is capped at 60% until real habitat "
-            "data is added."
-        )
-
-        if show_zones:
-            top = summary["top"]
-            st.markdown(
-                f"**Top-scoring zone:** {top['cardinal']} of center, {top['dist_nm']} NM "
-                f"({top['lat']:.4f}, {top['lon']:.4f}). Look for "
-                f"{top['structure'].lower()}; typical depth about {top['depth_ft']} ft "
-                "(species-range estimate, not a depth reading)."
-            )
-
-        st.markdown(
-            "**Recommended tackle**" + (" (stained / windy)" if summary["is_stained"] else " (clear)")
-        )
-        t = summary["tackle"]
-        st.markdown(
-            f"- **Lure/bait:** {t['bait_lure']}\n"
-            f"- **Color:** {t['color']}\n"
-            f"- **Size/weight:** {t['size_weight']}\n"
-            f"- **Presentation:** {t['presentation']}"
-        )
-
-        st.markdown("**Why**")
-        for line in summary["why"]:
-            st.markdown(f"- {line}")
-
-        if summary["notes"]:
-            st.markdown("**Context (not part of the score)**")
-            for line in summary["notes"]:
-                st.markdown(f"- {line}")
-
-        st.markdown(f"**Typical forage for this species:** {', '.join(summary['forage'])}")
-        st.caption("Forage is species knowledge, not an observation of bait at this location.")
-        st.markdown(f"**Structure types it favors:** {', '.join(summary['structures'])}")
+        if len(selected) == 1:
+            st.subheader(profile.common_name)
+            _species_panel(profile, scored[species_name]["summary"], show_zones)
+        else:
+            st.subheader("Selected species")
+            tabs = st.tabs([SPECIES_DB[n].common_name for n in selected])
+            for tab, n in zip(tabs, selected):
+                with tab:
+                    _species_panel(SPECIES_DB[n], scored[n]["summary"], show_zones)
 
     if show_zones:
-        st.subheader("Top 5 search zones")
+        st.subheader(f"Top 5 search zones: {SPECIES_DB[zone_species].common_name}")
         st.dataframe(
             [
                 {
@@ -773,14 +863,17 @@ def main() -> None:
                     "Lat": sp["lat"],
                     "Lon": sp["lon"],
                 }
-                for i, sp in enumerate(summary["ranked"], start=1)
+                for i, sp in enumerate(zs["ranked"], start=1)
             ],
             width="stretch",
             hide_index=True,
         )
 
+    fc_profile = profile
+    if len(selected) > 1:
+        fc_profile = SPECIES_DB[st.selectbox("Forecast for", selected, key="forecast_species")]
     forecast_section(
-        profile=profile,
+        profile=fc_profile,
         hourly=hourly,
         lat=float(lat),
         lon=float(lon),
